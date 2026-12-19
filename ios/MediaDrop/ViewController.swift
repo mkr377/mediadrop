@@ -6,7 +6,7 @@ import Photos
 /// 只需在 GitHub Actions 编译一次 .ipa；后续修改 X/Instagram/TikTok 解析逻辑与 UI
 /// 只需修改本地 web/ 目录并通过热更新同步，无需再上 GitHub 重新编译！
 final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate {
-    private let shellVersion = "1.3.4"
+    private let shellVersion = "1.3.5"
     private let keyBundleVersion = "mediadrop_bundle_version"
     private let keyLiveUrl = "mediadrop_live_url"
     private let defaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -404,6 +404,7 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
                 self.webView.evaluateJavaScript(js, completionHandler: nil)
             }
             let nav = UINavigationController(rootViewController: loginVC)
+            nav.modalPresentationStyle = .fullScreen
             self.present(nav, animated: true)
         }
     }
@@ -414,6 +415,10 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
     private let domain: String
     private let onDone: (String) -> Void
     private var loginWebView: WKWebView!
+    private var spinner: UIActivityIndicatorView!
+    private var errorLabel: UILabel!
+    private var didClose = false
+    private let mobileSafariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 
     init(title: String, url: URL, domain: String, onDone: @escaping (String) -> Void) {
         self.targetUrl = url
@@ -427,18 +432,104 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        view.backgroundColor = .systemBackground
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "取消", style: .plain, target: self, action: #selector(cancelTapped))
-        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "完成并保存", style: .done, target: self, action: #selector(doneTapped))
+        let doneBtn = UIBarButtonItem(title: "完成并保存", style: .done, target: self, action: #selector(doneTapped))
+        let reloadBtn = UIBarButtonItem(barButtonSystemItem: .refresh, target: self, action: #selector(reloadTapped))
+        navigationItem.rightBarButtonItems = [doneBtn, reloadBtn]
+
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.preferences.javaScriptEnabled = true
+        cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
+
         loginWebView = WKWebView(frame: view.bounds, configuration: cfg)
         loginWebView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        loginWebView.customUserAgent = mobileSafariUA
         loginWebView.navigationDelegate = self
+        loginWebView.backgroundColor = .systemBackground
         view.addSubview(loginWebView)
-        loginWebView.load(URLRequest(url: targetUrl))
+
+        spinner = UIActivityIndicatorView(style: .medium)
+        spinner.hidesWhenStopped = true
+        spinner.center = view.center
+        spinner.autoresizingMask = [.flexibleLeftMargin, .flexibleRightMargin, .flexibleTopMargin, .flexibleBottomMargin]
+        view.addSubview(spinner)
+
+        errorLabel = UILabel()
+        errorLabel.numberOfLines = 0
+        errorLabel.textAlignment = .center
+        errorLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        errorLabel.textColor = .white
+        errorLabel.backgroundColor = UIColor.systemRed.withAlphaComponent(0.9)
+        errorLabel.isHidden = true
+        errorLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(errorLabel)
+        NSLayoutConstraint.activate([
+            errorLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            errorLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            errorLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            errorLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 40)
+        ])
+
+        clearStaleCookiesAndLoad()
     }
 
-    @objc private func cancelTapped() { dismiss(animated: true) }
+    private func showError(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.errorLabel.text = "  \(text)  "
+            self?.errorLabel.isHidden = false
+            self?.spinner.stopAnimating()
+        }
+    }
+
+    private func hideError() {
+        DispatchQueue.main.async { [weak self] in
+            self?.errorLabel.isHidden = true
+        }
+    }
+
+    private func clearStaleCookiesAndLoad() {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        store.getAllCookies { [weak self] cookies in
+            guard let self = self else { return }
+            let matched = cookies.filter { $0.domain.contains(self.domain) }
+            let str = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            let hasValid = (self.domain.contains("instagram") && str.contains("sessionid="))
+                || (self.domain.contains("x.com") && str.contains("auth_token=") && str.contains("ct0="))
+            if hasValid {
+                self.startLoad()
+                return
+            }
+            let group = DispatchGroup()
+            for c in matched {
+                group.enter()
+                store.delete(c) { group.leave() }
+            }
+            group.notify(queue: .main) {
+                self.startLoad()
+            }
+        }
+    }
+
+    private func startLoad() {
+        hideError()
+        spinner.startAnimating()
+        var req = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.setValue(mobileSafariUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("zh-CN,zh-Hans;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        loginWebView.load(req)
+    }
+
+    @objc private func reloadTapped() {
+        startLoad()
+    }
+
+    @objc private func cancelTapped() {
+        didClose = true
+        dismiss(animated: true)
+    }
 
     @objc private func doneTapped() {
         captureCookiesAndDismiss()
@@ -452,9 +543,37 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.isForMainFrame, let http = navigationResponse.response as? HTTPURLResponse, http.statusCode >= 400 {
+            if http.statusCode == 429 {
+                showError("Instagram 官方限流 (HTTP 429)，可切换节点或右上角刷新重试")
+            } else {
+                showError("加载失败 (HTTP \(http.statusCode))")
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        spinner.startAnimating()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        if nsErr.code == NSURLErrorCancelled { return }
+        showError("页面错误：\(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        if nsErr.code == NSURLErrorCancelled { return }
+        showError("无法连接：\(error.localizedDescription)")
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        spinner.stopAnimating()
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
-            guard let self = self else { return }
+            guard let self = self, !self.didClose else { return }
             let matched = cookies.filter { $0.domain.contains(self.domain) }
             let str = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
             if (self.domain.contains("instagram") && str.contains("sessionid="))
@@ -467,6 +586,8 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
     }
 
     private func captureCookiesAndDismiss() {
+        guard !didClose else { return }
+        didClose = true
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self = self else { return }
             let matched = cookies.filter { $0.domain.contains(self.domain) }

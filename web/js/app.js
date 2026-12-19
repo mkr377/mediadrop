@@ -4,6 +4,7 @@
   const STORAGE_LAST_AUTO = 'mediadrop_last_auto_url_v1';
   let isBusy = false;
   let statusTimer = null;
+  let toastTimer = null;
 
   const els = {
     envBadge: document.getElementById('envBadge'),
@@ -12,6 +13,7 @@
     pasteBtn: document.getElementById('pasteBtn'),
     parseBtn: document.getElementById('parseBtn'),
     statusBar: document.getElementById('statusBar'),
+    toast: document.getElementById('toast'),
     resultSection: document.getElementById('resultSection'),
     resultPlatform: document.getElementById('resultPlatform'),
     resultAuthor: document.getElementById('resultAuthor'),
@@ -76,6 +78,20 @@
     });
     localStorage.setItem(STORAGE_HISTORY, JSON.stringify(list.slice(0, 20)));
     renderHistory();
+  }
+
+  function showToast(text, duration) {
+    if (!els.toast || !text) return;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    els.toast.textContent = text;
+    els.toast.classList.remove('hidden');
+    toastTimer = setTimeout(() => {
+      els.toast.classList.add('hidden');
+      toastTimer = null;
+    }, duration || 2000);
   }
 
   function setStatus(text, type) {
@@ -217,6 +233,7 @@
         try {
           await window.NativeBridge.saveMedia(item.url, item.filename, item.type, item.headers);
           setStatus('', '');
+          showToast(item.type === 'image' ? '已保存图片到相册' : '已保存到相册');
         } catch (err) {
           setStatus(err.message || '下载失败', 'err');
         } finally {
@@ -273,6 +290,7 @@
       saved.push(item.filename);
     }
       setStatus('', '');
+      showToast(saved.length > 1 ? '已自动保存 ' + saved.length + ' 个到相册' : '已自动保存到相册');
   }
 
   async function handleParse(options) {
@@ -426,6 +444,7 @@
     saveSettings(s);
     closeSettings();
     setStatus('', '');
+    showToast('已保存');
   });
 
   if (els.loginIgBtn) {
