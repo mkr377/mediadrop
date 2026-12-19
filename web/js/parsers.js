@@ -101,7 +101,7 @@
     return pairs.join('; ');
   }
 
-  function mergeCookieStrings(base, extra) {
+  function mergeCookieStrings() {
     const map = new Map();
     const add = (str) => {
       if (!str) return;
@@ -113,8 +113,9 @@
         if (k && v !== '') map.set(k, v);
       }
     };
-    add(base);
-    add(extra);
+    for (let i = 0; i < arguments.length; i++) {
+      add(arguments[i]);
+    }
     const out = [];
     map.forEach((v, k) => out.push(k + '=' + v));
     return out.join('; ');
@@ -135,6 +136,29 @@
       return 'https://www.tiktok.com/@_/video/' + videoId;
     }
     return url;
+  }
+
+  function summarizeTikTokCookieFlags(cookieStr) {
+    if (!cookieStr) return 'none';
+    const keys = new Set();
+    for (const part of String(cookieStr).split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k && v !== '') keys.add(k);
+    }
+    const checks = [
+      ['sid', 'sessionid'],
+      ['ss', 'sessionid_ss'],
+      ['tt', 'sid_tt'],
+      ['sg', 'sid_guard'],
+      ['uid', 'uid_tt'],
+      ['cc', 'store-country-code'],
+      ['idc', 'store-idc'],
+    ];
+    const hit = checks.filter(([, name]) => keys.has(name)).map(([tag]) => tag);
+    return hit.length ? hit.join(',') : 'other(' + keys.size + ')';
   }
 
   function filterTikTokCoreCookie(cookieStr) {
@@ -285,6 +309,7 @@
 
     const diag = [];
     if (!videoId) diag.push('no_vid');
+    diag.push('ck=' + summarizeTikTokCookieFlags(tiktokCookie));
     let classifiedInfo = null;
     let privateInfo = false;
     let takeDownCode = 0;
@@ -310,16 +335,30 @@
         if (reqCookie) {
           pageHeaders['Cookie'] = reqCookie;
         }
-        const resp = await global.NativeBridge.httpFetch(att.url, {
+        let activeCookie = reqCookie;
+        let wafNote = '';
+        let resp = await global.NativeBridge.httpFetch(att.url, {
           headers: pageHeaders,
         });
+        if (resp.ok && resp.text && resp.text.length < 8000 && resp.text.indexOf('id="wci"') >= 0 && resp.text.indexOf('id="cs"') >= 0) {
+          const solved = solveTikTokWafChallenge(resp.text);
+          if (solved) {
+            wafNote = 'waf->';
+            const challengeSetCookie = mergeCookies(resp.setCookie);
+            activeCookie = mergeCookieStrings(reqCookie, challengeSetCookie, solved);
+            const retryHeaders = Object.assign({}, pageHeaders, { Cookie: activeCookie });
+            resp = await global.NativeBridge.httpFetch(att.url, { headers: retryHeaders });
+          } else {
+            wafNote = 'waf_fail->';
+          }
+        }
         if (!resp.ok || !resp.text) {
-          diag.push(att.tag + ':http=' + resp.status + ',len=' + (resp.text ? resp.text.length : 0));
+          diag.push(att.tag + ':' + wafNote + 'http=' + resp.status + ',len=' + (resp.text ? resp.text.length : 0));
           continue;
         }
 
         const respCookie = mergeCookies(resp.setCookie);
-        const cookieHeader = mergeCookieStrings(reqCookie, respCookie);
+        const cookieHeader = mergeCookieStrings(activeCookie, respCookie);
         const dlHeaders = {
           'User-Agent': DESKTOP_UA,
           'Referer': 'https://www.tiktok.com/',
@@ -329,23 +368,31 @@
         const extracted = extractTikTokDetailFromHtml(resp.text);
         const item = extracted.item;
         const detail = extracted.detail || {};
+        const ctxNote =
+          (extracted.hasUni
+            ? ',u=' + (extracted.hasUser ? '1' : '0') + (extracted.region ? ',r=' + extracted.region : '')
+            : '');
 
         if (!item) {
           const lowHtml = resp.text.toLowerCase();
           if (lowHtml.includes('verify-ele') || lowHtml.includes('tt-captcha') || lowHtml.includes('captcha')) {
             sawCaptcha = true;
-            diag.push(att.tag + ':captcha');
+            diag.push(att.tag + ':' + wafNote + 'captcha');
           } else if (detail.statusCode && detail.statusCode !== 0) {
             lastStatusErr =
               'statusCode=' + detail.statusCode + (detail.statusMsg ? '：' + detail.statusMsg : '');
-            diag.push(att.tag + ':sc=' + detail.statusCode);
+            diag.push(att.tag + ':' + wafNote + 'sc=' + detail.statusCode + ctxNote);
           } else if (extracted.hasUni) {
             const ks = (extracted.scopeKeys || []).slice(0, 6).join('|');
-            diag.push(att.tag + ':no_item(' + (ks || 'empty_scope') + ')');
+            diag.push(att.tag + ':' + wafNote + 'no_item(' + (ks || 'empty_scope') + ctxNote + ')');
           } else {
             const tm = resp.text.match(/<title[^>]*>([^<]{1,40})<\/title>/i);
             const titleHint = tm ? tm[1].trim() : '';
-            diag.push(att.tag + ':no_uni(len=' + resp.text.length + (titleHint ? ',' + titleHint : '') + ')');
+            const hasWafTag = resp.text.indexOf('slardarClient') >= 0 || resp.text.indexOf('id="wci"') >= 0;
+            diag.push(
+              att.tag + ':' + wafNote + 'no_uni(len=' + resp.text.length +
+              (hasWafTag ? ',waf' : '') + (titleHint ? ',' + titleHint : '') + ')'
+            );
           }
           continue;
         }
@@ -367,22 +414,22 @@
             code: item.ContentClassificationReason || '',
             withSession: !!reqCookie,
           };
-          diag.push(att.tag + ':classified(' + (classifiedInfo.code || 'yes') + ')');
+          diag.push(att.tag + ':' + wafNote + 'classified(' + (classifiedInfo.code || 'yes') + ctxNote + ')');
           // 若带 Cookie 仍被分级拦截，不必再匿名请求
           if (reqCookie && att.tag === 'full') break;
           continue;
         }
         if (item.privateItem || item.secret || item.forFriend) {
           privateInfo = true;
-          diag.push(att.tag + ':private');
+          diag.push(att.tag + ':' + wafNote + 'private' + ctxNote);
           continue;
         }
         if (item.takeDown) {
           takeDownCode = item.takeDown;
-          diag.push(att.tag + ':takedown=' + item.takeDown);
+          diag.push(att.tag + ':' + wafNote + 'takedown=' + item.takeDown + ctxNote);
           break;
         }
-        diag.push(att.tag + ':empty_media');
+        diag.push(att.tag + ':' + wafNote + 'empty_media' + ctxNote);
       } catch (err) {
         diag.push(att.tag + ':err=' + ((err && err.message) || 'unknown').slice(0, 40));
       }
@@ -417,6 +464,141 @@
     throw new Error('TikTok 官方页面解析失败，请确认链接有效且当前网络可访问 tiktok.com' + diagStr);
   }
 
+  function extractElementClassById(html, elId) {
+    const tagRe = new RegExp('<[^>]+\\bid=["\']' + elId + '["\'][^>]*>', 'i');
+    const tagMatch = html.match(tagRe);
+    if (!tagMatch) return '';
+    const clsMatch = tagMatch[0].match(/\bclass=["\']([^"\']*)["\']/i);
+    return clsMatch ? clsMatch[1].trim() : '';
+  }
+
+  function b64ToBytes(b64) {
+    const clean = String(b64 || '').replace(/\s+/g, '');
+    const padLen = (4 - (clean.length % 4)) % 4;
+    const bin = atob(clean + '='.repeat(padLen));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function sha256Bytes(msg) {
+    const K = [
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+
+    const len = msg.length;
+    const bitLen = len * 8;
+    const paddedLen = Math.ceil((len + 9) / 64) * 64;
+    const buf = new Uint8Array(paddedLen);
+    buf.set(msg);
+    buf[len] = 0x80;
+    const hi = Math.floor(bitLen / 0x100000000);
+    const lo = bitLen >>> 0;
+    buf[paddedLen - 8] = (hi >>> 24) & 0xff;
+    buf[paddedLen - 7] = (hi >>> 16) & 0xff;
+    buf[paddedLen - 6] = (hi >>> 8) & 0xff;
+    buf[paddedLen - 5] = hi & 0xff;
+    buf[paddedLen - 4] = (lo >>> 24) & 0xff;
+    buf[paddedLen - 3] = (lo >>> 16) & 0xff;
+    buf[paddedLen - 2] = (lo >>> 8) & 0xff;
+    buf[paddedLen - 1] = lo & 0xff;
+
+    const w = new Int32Array(64);
+    for (let off = 0; off < paddedLen; off += 64) {
+      for (let i = 0; i < 16; i++) {
+        const j = off + i * 4;
+        w[i] = (buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3];
+      }
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+        const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + K[i] + w[i]) | 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0;
+        d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+      h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+    }
+
+    const out = new Uint8Array(32);
+    const hs = [h0, h1, h2, h3, h4, h5, h6, h7];
+    for (let i = 0; i < 8; i++) {
+      out[i * 4] = (hs[i] >>> 24) & 0xff;
+      out[i * 4 + 1] = (hs[i] >>> 16) & 0xff;
+      out[i * 4 + 2] = (hs[i] >>> 8) & 0xff;
+      out[i * 4 + 3] = hs[i] & 0xff;
+    }
+    return out;
+  }
+
+  function solveTikTokWafChallenge(html) {
+    try {
+      const wciName = extractElementClassById(html, 'wci');
+      const csB64 = extractElementClassById(html, 'cs');
+      if (!wciName || !csB64) return '';
+      const payloadBytes = b64ToBytes(csB64);
+      let jsonStr = '';
+      for (let i = 0; i < payloadBytes.length; i++) jsonStr += String.fromCharCode(payloadBytes[i]);
+      const data = JSON.parse(jsonStr);
+      if (!data || !data.v || !data.v.a || !data.v.c) return '';
+      const prefix = b64ToBytes(data.v.a);
+      const target = b64ToBytes(data.v.c);
+      if (target.length !== 32) return '';
+
+      let found = -1;
+      for (let i = 0; i < 200000; i++) {
+        const s = String(i);
+        const input = new Uint8Array(prefix.length + s.length);
+        input.set(prefix);
+        for (let k = 0; k < s.length; k++) input[prefix.length + k] = s.charCodeAt(k);
+        const digest = sha256Bytes(input);
+        let match = true;
+        for (let k = 0; k < 32; k++) {
+          if (digest[k] !== target[k]) { match = false; break; }
+        }
+        if (match) { found = i; break; }
+      }
+      if (found < 0) return '';
+
+      data.d = btoa(String(found));
+      const solStr = JSON.stringify(data);
+      const solBytes = new Uint8Array(solStr.length);
+      for (let i = 0; i < solStr.length; i++) solBytes[i] = solStr.charCodeAt(i);
+      const cookies = [wciName + '=' + bytesToB64(solBytes)];
+
+      const rciName = extractElementClassById(html, 'rci');
+      const rsVal = extractElementClassById(html, 'rs');
+      if (rciName && rsVal) cookies.push(rciName + '=' + rsVal);
+      return cookies.join('; ');
+    } catch (_) {
+      return '';
+    }
+  }
+
   function sliceScriptById(html, scriptId) {
     const marker = 'id="' + scriptId + '"';
     const idx = html.indexOf(marker);
@@ -436,13 +618,19 @@
         const data = JSON.parse(uniText);
         const scope = data['__DEFAULT_SCOPE__'] || {};
         const scopeKeys = Object.keys(scope);
+        const appCtx = scope['webapp.app-context'] || {};
+        const hasUser = !!(
+          appCtx.user &&
+          (appCtx.user.uid || appCtx.user.uniqueId || appCtx.user.secUid)
+        );
+        const region = appCtx.region || '';
         const detail = scope['webapp.video-detail'] || scope['webapp.reflow.video.detail'] || {};
         if (detail.itemInfo && detail.itemInfo.itemStruct) {
-          return { item: detail.itemInfo.itemStruct, detail, hasUni: true, scopeKeys };
+          return { item: detail.itemInfo.itemStruct, detail, hasUni: true, scopeKeys, hasUser, region };
         }
-        return { item: null, detail, hasUni: true, scopeKeys };
+        return { item: null, detail, hasUni: true, scopeKeys, hasUser, region };
       } catch (_) {
-        return { item: null, detail: {}, hasUni: true, scopeKeys: ['json_err'] };
+        return { item: null, detail: {}, hasUni: true, scopeKeys: ['json_err'], hasUser: false, region: '' };
       }
     }
 

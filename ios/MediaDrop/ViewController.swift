@@ -6,7 +6,7 @@ import Photos
 /// 只需在 GitHub Actions 编译一次 .ipa；后续修改 X/Instagram/TikTok 解析逻辑与 UI
 /// 只需修改本地 web/ 目录并通过热更新同步，无需再上 GitHub 重新编译！
 final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate {
-    private let shellVersion = "1.3.17"
+    private let shellVersion = "1.3.19"
     private let keyBundleVersion = "mediadrop_bundle_version"
     private let keyLiveUrl = "mediadrop_live_url"
     private let defaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -183,13 +183,23 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
 
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.httpMethod = method
+        req.httpShouldHandleCookies = false
         applyHeaders(&req, from: headers)
         if method != "GET" && method != "HEAD" {
             req.httpBody = body.data(using: .utf8)
         }
 
-        let delegate = RedirectDelegate(follow: follow)
-        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.httpCookieAcceptPolicy = .never
+
+        let delegate = RedirectDelegate(
+            follow: follow,
+            originalHost: url.host?.lowercased() ?? "",
+            originalCookie: req.value(forHTTPHeaderField: "Cookie")
+        )
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         session.dataTask(with: req) { [weak self] data, resp, err in
             defer { session.finishTasksAndInvalidate() }
             if let err = err {
@@ -553,15 +563,17 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
     }
 }
 
-private func hasValidPlatformCookie(domain: String, cookie: String) -> Bool {
+private func hasValidPlatformCookie(domain: String, cookie: String, allowPartial: Bool = true) -> Bool {
     if domain.contains("instagram") {
         return cookie.contains("sessionid=")
     }
     if domain.contains("tiktok") {
-        return cookie.contains("sessionid=")
+        if cookie.contains("sessionid=")
             || cookie.contains("sessionid_ss=")
-            || cookie.contains("sid_tt=")
-            || cookie.contains("sid_guard=")
+            || cookie.contains("sid_tt=") {
+            return true
+        }
+        return allowPartial && cookie.contains("sid_guard=")
     }
     if domain.contains("x.com") {
         return cookie.contains("auth_token=") && cookie.contains("ct0=")
@@ -578,13 +590,34 @@ private func matchesPlatformCookieDomain(_ cookieDomain: String, targetDomain: S
 }
 
 private func buildCookieString(from cookies: [HTTPCookie], targetDomain: String) -> String {
+    let now = Date()
+    let hostPref = targetDomain.lowercased()
+    let filtered = cookies.filter { c in
+        guard matchesPlatformCookieDomain(c.domain, targetDomain: targetDomain) else { return false }
+        guard !c.name.isEmpty && !c.value.isEmpty else { return false }
+        if let exp = c.expiresDate, exp <= now { return false }
+        return true
+    }
+    // 优先保留主域（如 www.tiktok.com / .tiktok.com）及较晚过期的同名 Cookie，避免被过期子域覆盖
+    let sorted = filtered.sorted { a, b in
+        func score(_ c: HTTPCookie) -> Int {
+            let d = c.domain.lowercased()
+            if d == "www.\(hostPref)" { return 3 }
+            if d == ".\(hostPref)" || d == hostPref { return 2 }
+            return 1
+        }
+        let sa = score(a)
+        let sb = score(b)
+        if sa != sb { return sa < sb }
+        let ta = a.expiresDate?.timeIntervalSince1970 ?? 0
+        let tb = b.expiresDate?.timeIntervalSince1970 ?? 0
+        return ta < tb
+    }
     var dict: [String: String] = [:]
     var order: [String] = []
-    for c in cookies where matchesPlatformCookieDomain(c.domain, targetDomain: targetDomain) {
-        if !c.name.isEmpty && !c.value.isEmpty {
-            if dict[c.name] == nil { order.append(c.name) }
-            dict[c.name] = c.value
-        }
+    for c in sorted {
+        if dict[c.name] == nil { order.append(c.name) }
+        dict[c.name] = c.value
     }
     return order.compactMap { k in dict[k].map { "\(k)=\($0)" } }.joined(separator: "; ")
 }
@@ -705,7 +738,7 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self = self, !self.didClose, !self.autoScheduled else { return }
             let str = buildCookieString(from: cookies, targetDomain: self.domain)
-            if hasValidPlatformCookie(domain: self.domain, cookie: str) {
+            if hasValidPlatformCookie(domain: self.domain, cookie: str, allowPartial: false) {
                 self.autoScheduled = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                     self.captureCookiesAndDismiss()
@@ -810,9 +843,29 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
     }
 }
 
+private func sharesCookieDomain(_ hostA: String, _ hostB: String) -> Bool {
+    let a = hostA.lowercased()
+    let b = hostB.lowercased()
+    if a.isEmpty || b.isEmpty { return false }
+    if a == b { return true }
+    for root in ["tiktok.com", "instagram.com", "x.com", "twitter.com"] {
+        if (a == root || a.hasSuffix(".\(root)")) && (b == root || b.hasSuffix(".\(root)")) {
+            return true
+        }
+    }
+    return false
+}
+
 private final class RedirectDelegate: NSObject, URLSessionTaskDelegate {
     private let follow: Bool
-    init(follow: Bool) { self.follow = follow }
+    private let originalHost: String
+    private let originalCookie: String?
+
+    init(follow: Bool, originalHost: String = "", originalCookie: String? = nil) {
+        self.follow = follow
+        self.originalHost = originalHost
+        self.originalCookie = originalCookie
+    }
 
     func urlSession(
         _ session: URLSession,
@@ -821,6 +874,20 @@ private final class RedirectDelegate: NSObject, URLSessionTaskDelegate {
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        completionHandler(follow ? request : nil)
+        guard follow else {
+            completionHandler(nil)
+            return
+        }
+        var nextReq = request
+        nextReq.httpShouldHandleCookies = false
+        let nextHost = nextReq.url?.host?.lowercased() ?? ""
+        if sharesCookieDomain(originalHost, nextHost) {
+            if let cookie = originalCookie, !cookie.isEmpty, nextReq.value(forHTTPHeaderField: "Cookie") == nil {
+                nextReq.setValue(cookie, forHTTPHeaderField: "Cookie")
+            }
+        } else {
+            nextReq.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
+        completionHandler(nextReq)
     }
 }

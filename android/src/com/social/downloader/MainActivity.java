@@ -44,7 +44,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
-    private static final String SHELL_VERSION = "1.3.16";
+    private static final String SHELL_VERSION = "1.3.19";
     private static final String PREFS = "mediadrop_shell";
     private static final String KEY_BUNDLE_VER = "bundle_version";
     private static final String KEY_LIVE_URL = "live_url";
@@ -269,7 +269,11 @@ public class MainActivity extends Activity {
                 if (cm != null && cm.hasPrimaryClip()) {
                     ClipData clip = cm.getPrimaryClip();
                     if (clip != null && clip.getItemCount() > 0) {
-                        CharSequence cs = clip.getItemAt(0).coerceToText(MainActivity.this);
+                        ClipData.Item item = clip.getItemAt(0);
+                        CharSequence cs = item.getText();
+                        if (cs == null) {
+                            cs = item.coerceToText(MainActivity.this);
+                        }
                         text = cs != null ? cs.toString() : "";
                     }
                 }
@@ -283,6 +287,10 @@ public class MainActivity extends Activity {
     }
 
     private void applyHeaders(HttpURLConnection conn, JSONObject headers) {
+        applyHeaders(conn, headers, true);
+    }
+
+    private void applyHeaders(HttpURLConnection conn, JSONObject headers, boolean includeCookie) {
         boolean hasUa = false;
         if (headers != null) {
             Iterator<String> keys = headers.keys();
@@ -290,6 +298,7 @@ public class MainActivity extends Activity {
                 String k = keys.next();
                 String v = headers.optString(k, "");
                 if (!k.isEmpty() && !v.isEmpty()) {
+                    if (!includeCookie && k.equalsIgnoreCase("Cookie")) continue;
                     conn.setRequestProperty(k, v);
                     if (k.equalsIgnoreCase("User-Agent")) hasUa = true;
                 }
@@ -298,6 +307,20 @@ public class MainActivity extends Activity {
         if (!hasUa) {
             conn.setRequestProperty("User-Agent", DEFAULT_UA);
         }
+    }
+
+    private boolean sharesCookieDomain(String hostA, String hostB) {
+        String a = hostA == null ? "" : hostA.toLowerCase();
+        String b = hostB == null ? "" : hostB.toLowerCase();
+        if (a.isEmpty() || b.isEmpty()) return false;
+        if (a.equals(b)) return true;
+        String[] roots = new String[]{"tiktok.com", "instagram.com", "x.com", "twitter.com"};
+        for (String root : roots) {
+            boolean matchA = a.equals(root) || a.endsWith("." + root);
+            boolean matchB = b.equals(root) || b.endsWith("." + root);
+            if (matchA && matchB) return true;
+        }
+        return false;
     }
 
     private String collectSetCookies(HttpURLConnection conn) {
@@ -322,22 +345,64 @@ public class MainActivity extends Activity {
         String body = params.optString("body", "");
         boolean follow = params.optBoolean("followRedirects", true);
 
-        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setRequestMethod(method);
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(20000);
-        conn.setInstanceFollowRedirects(follow);
-        applyHeaders(conn, headers);
+        URL initialUrl = new URL(urlStr);
+        String originalHost = initialUrl.getHost() != null ? initialUrl.getHost().toLowerCase() : "";
+        String curUrl = urlStr;
+        String curMethod = method;
+        String curBody = body;
 
-        if (!"GET".equals(method) && !"HEAD".equals(method)) {
-            byte[] data = body.getBytes(StandardCharsets.UTF_8);
-            conn.setDoOutput(true);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(data);
+        HttpURLConnection conn = null;
+        int status = 0;
+        String location = "";
+        StringBuilder allSetCookies = new StringBuilder();
+        int maxHops = follow ? 6 : 0;
+
+        for (int hop = 0; hop <= maxHops; hop++) {
+            URL u = new URL(curUrl);
+            String curHost = u.getHost() != null ? u.getHost().toLowerCase() : "";
+            boolean keepCookie = hop == 0 || sharesCookieDomain(originalHost, curHost);
+
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setRequestMethod(curMethod);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(20000);
+            conn.setInstanceFollowRedirects(false);
+            applyHeaders(conn, headers, keepCookie);
+
+            if (!"GET".equals(curMethod) && !"HEAD".equals(curMethod)) {
+                byte[] data = curBody.getBytes(StandardCharsets.UTF_8);
+                conn.setDoOutput(true);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(data);
+                }
+            }
+
+            status = conn.getResponseCode();
+            location = conn.getHeaderField("Location");
+            String hopCookie = collectSetCookies(conn);
+            if (!hopCookie.isEmpty()) {
+                if (allSetCookies.length() > 0) allSetCookies.append(", ");
+                allSetCookies.append(hopCookie);
+            }
+
+            boolean isRedirect = follow && hop < maxHops && location != null && !location.isEmpty()
+                    && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308);
+            if (isRedirect) {
+                String nextUrl = new URL(u, location).toString();
+                if (!nextUrl.startsWith("http://") && !nextUrl.startsWith("https://")) {
+                    break;
+                }
+                conn.disconnect();
+                curUrl = nextUrl;
+                if (status == 303 || ((status == 301 || status == 302) && "POST".equals(curMethod))) {
+                    curMethod = "GET";
+                    curBody = "";
+                }
+            } else {
+                break;
             }
         }
 
-        int status = conn.getResponseCode();
         InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
         String respBody = "";
         if (is != null) {
@@ -350,9 +415,8 @@ public class MainActivity extends Activity {
             respBody = new String(baos.toByteArray(), StandardCharsets.UTF_8);
             is.close();
         }
-        String finalUrl = conn.getURL() != null ? conn.getURL().toString() : urlStr;
-        String location = conn.getHeaderField("Location");
-        String setCookie = collectSetCookies(conn);
+        String finalUrl = conn.getURL() != null ? conn.getURL().toString() : curUrl;
+        String setCookie = allSetCookies.toString();
         conn.disconnect();
 
         JSONObject res = new JSONObject();
@@ -630,15 +694,21 @@ public class MainActivity extends Activity {
     }
 
     private boolean hasValidPlatformCookie(String platform, String cookie) {
+        return hasValidPlatformCookie(platform, cookie, true);
+    }
+
+    private boolean hasValidPlatformCookie(String platform, String cookie, boolean allowPartial) {
         if (cookie == null || cookie.isEmpty()) return false;
         if ("x".equals(platform)) {
             return cookie.contains("auth_token=") && cookie.contains("ct0=");
         }
         if ("tiktok".equals(platform)) {
-            return cookie.contains("sessionid=")
+            if (cookie.contains("sessionid=")
                     || cookie.contains("sessionid_ss=")
-                    || cookie.contains("sid_tt=")
-                    || cookie.contains("sid_guard=");
+                    || cookie.contains("sid_tt=")) {
+                return true;
+            }
+            return allowPartial && cookie.contains("sid_guard=");
         }
         return cookie.contains("sessionid=");
     }
@@ -869,7 +939,7 @@ public class MainActivity extends Activity {
                 if (closed[0] || autoScheduled[0]) return;
                 String curUrl = popupRef[0] != null ? popupRef[0].getUrl() : loginWv.getUrl();
                 String c = readPlatformCookie(cm, platform, cookieHost, curUrl);
-                if (hasValidPlatformCookie(platform, c)) {
+                if (hasValidPlatformCookie(platform, c, false)) {
                     autoScheduled[0] = true;
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                         cm.flush();
