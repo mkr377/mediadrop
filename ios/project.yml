@@ -1,0 +1,33 @@
+name: MediaDrop
+options:
+  bundleIdPrefix: com.social
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: "NO"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+targets:
+  MediaDrop:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: MediaDrop
+      - path: ../web
+        type: folder
+        buildPhase: resources
+    info:
+      path: MediaDrop/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.social.mediadrop
+        PRODUCT_NAME: MediaDrop
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: MediaDrop/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

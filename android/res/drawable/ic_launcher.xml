@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 深炭黑圆角矩形底色（Apple Dark Icon 质感） -->
+    <path
+        android:fillColor="#111113"
+        android:pathData="M24,0 L84,0 Q108,0 108,24 L108,84 Q108,108 84,108 L24,108 Q0,108 0,84 L0,24 Q0,0 24,0 Z" />
+
+    <!-- 极简几何水滴（对应 MediaDrop） -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,19 C54,19 28,48.5 28,64.5 C28,78.86 39.64,90.5 54,90.5 C68.36,90.5 80,78.86 80,64.5 C80,48.5 54,19 54,19 Z" />
+
+    <!-- 系统蓝向下保存箭头（克制、一眼识义） -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#0A84FF"
+        android:strokeWidth="6.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M54,48 L54,73 M42.5,62 L54,73.5 L65.5,62" />
+</vector>

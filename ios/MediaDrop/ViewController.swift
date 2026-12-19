@@ -1,0 +1,496 @@
+import UIKit
+import WebKit
+import Photos
+
+/// 纯原生 iOS 轻量壳 App（WKWebView + NativeBridge）
+/// 只需在 GitHub Actions 编译一次 .ipa；后续修改 X/Instagram/TikTok 解析逻辑与 UI
+/// 只需修改本地 web/ 目录并通过热更新同步，无需再上 GitHub 重新编译！
+final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate {
+    private let shellVersion = "1.3.4"
+    private let keyBundleVersion = "mediadrop_bundle_version"
+    private let keyLiveUrl = "mediadrop_live_url"
+    private let defaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    private var webView: WKWebView!
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 11/255, green: 14/255, blue: 20/255, alpha: 1)
+
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.userContentController.add(self, name: "MediaDropBridge")
+
+        webView = WKWebView(frame: view.bounds, configuration: config)
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webView.isOpaque = false
+        webView.backgroundColor = UIColor(red: 11/255, green: 14/255, blue: 20/255, alpha: 1)
+        webView.scrollView.backgroundColor = webView.backgroundColor
+        webView.navigationDelegate = self
+        view.addSubview(webView)
+
+        loadCurrentBundle()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onAppBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func onAppBecomeActive() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.webView.evaluateJavaScript("window.__onAppResume && window.__onAppResume();", completionHandler: nil)
+        }
+    }
+
+    private func hotUpdateDir() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("web_hotupdate", isDirectory: true)
+    }
+
+    private func loadCurrentBundle() {
+        let defaults = UserDefaults.standard
+        if let liveStr = defaults.string(forKey: keyLiveUrl), !liveStr.isEmpty, let url = URL(string: liveStr) {
+            webView.load(URLRequest(url: url))
+            return
+        }
+        let hotDir = hotUpdateDir()
+        let hotIndex = hotDir.appendingPathComponent("index.html")
+        if FileManager.default.fileExists(atPath: hotIndex.path) {
+            webView.loadFileURL(hotIndex, allowingReadAccessTo: hotDir)
+            return
+        }
+        if let builtinDir = Bundle.main.resourceURL?.appendingPathComponent("web", isDirectory: true) {
+            let builtinIndex = builtinDir.appendingPathComponent("index.html")
+            if FileManager.default.fileExists(atPath: builtinIndex.path) {
+                webView.loadFileURL(builtinIndex, allowingReadAccessTo: builtinDir)
+                return
+            }
+        }
+        webView.loadHTMLString("<h3 style='color:#fff;padding:24px'>未找到内置 web 资源包</h3>", baseURL: nil)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "MediaDropBridge",
+              let raw = message.body as? String,
+              let data = raw.data(using: .utf8),
+              let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+        let id = msg["id"] as? String ?? ""
+        let action = msg["action"] as? String ?? ""
+        let params = msg["params"] as? [String: Any] ?? [:]
+
+        switch action {
+        case "getInfo":
+            handleGetInfo(id: id)
+        case "readClipboard":
+            let text = UIPasteboard.general.string ?? ""
+            reply(id: id, ok: true, payload: ["text": text])
+        case "httpFetch":
+            handleHttpFetch(id: id, params: params)
+        case "resolveUrl":
+            handleResolveUrl(id: id, params: params)
+        case "saveMedia":
+            handleSaveMedia(id: id, params: params)
+        case "applyHotUpdate":
+            handleApplyHotUpdate(id: id, params: params)
+        case "openLiveUrl":
+            handleOpenLiveUrl(id: id, params: params)
+        case "resetBuiltin":
+            handleResetBuiltin(id: id)
+        case "openPlatformLogin":
+            handleOpenPlatformLogin(id: id, params: params)
+        default:
+            reply(id: id, ok: false, payload: "未知原生方法: \(action)")
+        }
+    }
+
+    private func reply(id: String, ok: Bool, payload: Any) {
+        let jsonStr: String
+        if let dict = payload as? [String: Any],
+           let d = try? JSONSerialization.data(withJSONObject: dict),
+           let s = String(data: d, encoding: .utf8) {
+            jsonStr = s
+        } else if let str = payload as? String,
+                  let d = try? JSONSerialization.data(withJSONObject: [str]),
+                  let arr = String(data: d, encoding: .utf8),
+                  arr.count >= 2 {
+            jsonStr = String(arr.dropFirst().dropLast())
+        } else {
+            jsonStr = "\"\""
+        }
+        let idData = (try? JSONSerialization.data(withJSONObject: [id])) ?? Data()
+        let idArr = String(data: idData, encoding: .utf8) ?? "[\"\"]"
+        let quotedId = String(idArr.dropFirst().dropLast())
+        let js = "window.__nativeCallback && window.__nativeCallback(\(quotedId),\(ok ? "true" : "false"),\(jsonStr));"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func handleGetInfo(id: String) {
+        let defaults = UserDefaults.standard
+        let hotIndex = hotUpdateDir().appendingPathComponent("index.html")
+        let source: String
+        let ver: String
+        if let live = defaults.string(forKey: keyLiveUrl), !live.isEmpty {
+            source = "live"
+            ver = "live"
+        } else if FileManager.default.fileExists(atPath: hotIndex.path) {
+            source = "hotupdate"
+            ver = defaults.string(forKey: keyBundleVersion) ?? "hotupdate"
+        } else {
+            source = "builtin"
+            ver = "v\(shellVersion)"
+        }
+        reply(id: id, ok: true, payload: [
+            "platform": "ios",
+            "shellVersion": shellVersion,
+            "source": source,
+            "bundleVersion": ver
+        ])
+    }
+
+    private func applyHeaders(_ req: inout URLRequest, from headers: [String: Any]?) {
+        var hasUA = false
+        if let headers = headers {
+            for (k, v) in headers {
+                let val = String(describing: v)
+                if !k.isEmpty && !val.isEmpty {
+                    req.setValue(val, forHTTPHeaderField: k)
+                    if k.lowercased() == "user-agent" { hasUA = true }
+                }
+            }
+        }
+        if !hasUA {
+            req.setValue(defaultUA, forHTTPHeaderField: "User-Agent")
+        }
+    }
+
+    private func handleHttpFetch(id: String, params: [String: Any]) {
+        guard let urlStr = params["url"] as? String, let url = URL(string: urlStr) else {
+            reply(id: id, ok: false, payload: "无效 URL")
+            return
+        }
+        let method = (params["method"] as? String ?? "GET").uppercased()
+        let headers = params["headers"] as? [String: Any]
+        let body = params["body"] as? String ?? ""
+        let follow = params["followRedirects"] as? Bool ?? true
+
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        req.httpMethod = method
+        applyHeaders(&req, from: headers)
+        if method != "GET" && method != "HEAD" {
+            req.httpBody = body.data(using: .utf8)
+        }
+
+        let delegate = RedirectDelegate(follow: follow)
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        session.dataTask(with: req) { [weak self] data, resp, err in
+            defer { session.finishTasksAndInvalidate() }
+            if let err = err {
+                self?.reply(id: id, ok: false, payload: err.localizedDescription)
+                return
+            }
+            let http = resp as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let finalUrl = resp?.url?.absoluteString ?? urlStr
+            let location = http?.value(forHTTPHeaderField: "Location") ?? ""
+            var setCookie = ""
+            if let allHeaders = http?.allHeaderFields {
+                var cookies: [String] = []
+                for (k, v) in allHeaders {
+                    if String(describing: k).lowercased() == "set-cookie" {
+                        cookies.append(String(describing: v))
+                    }
+                }
+                setCookie = cookies.joined(separator: ", ")
+            }
+            self?.reply(id: id, ok: true, payload: [
+                "status": status,
+                "body": text,
+                "url": finalUrl,
+                "location": location,
+                "setCookie": setCookie
+            ])
+        }.resume()
+    }
+
+    private func handleResolveUrl(id: String, params: [String: Any]) {
+        guard let urlStr = params["url"] as? String, let url = URL(string: urlStr) else {
+            reply(id: id, ok: false, payload: "无效 URL")
+            return
+        }
+        let headers = params["headers"] as? [String: Any]
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "GET"
+        applyHeaders(&req, from: headers)
+        let session = URLSession(configuration: .ephemeral)
+        session.dataTask(with: req) { [weak self] _, resp, _ in
+            defer { session.finishTasksAndInvalidate() }
+            let finalUrl = resp?.url?.absoluteString ?? urlStr
+            self?.reply(id: id, ok: true, payload: ["url": finalUrl])
+        }.resume()
+    }
+
+    private func handleSaveMedia(id: String, params: [String: Any]) {
+        guard let urlStr = params["url"] as? String, let url = URL(string: urlStr) else {
+            reply(id: id, ok: false, payload: "无效媒体 URL")
+            return
+        }
+        let mediaType = (params["mediaType"] as? String ?? "video").lowercased()
+        let isImage = mediaType == "image"
+        let rawName = params["filename"] as? String ?? "mediadrop_\(Int(Date().timeIntervalSince1970))"
+        var safeName = rawName.replacingOccurrences(of: "[\\\\/:*?\"<>|\\r\\n]+", with: "_", options: .regularExpression)
+        if isImage && !safeName.lowercased().hasSuffix(".jpg") && !safeName.lowercased().hasSuffix(".png") {
+            safeName += ".jpg"
+        } else if !isImage && !safeName.lowercased().hasSuffix(".mp4") {
+            safeName += ".mp4"
+        }
+        let headers = params["headers"] as? [String: Any]
+
+        var req = URLRequest(url: url, timeoutInterval: 60)
+        applyHeaders(&req, from: headers)
+
+        let session = URLSession(configuration: .ephemeral)
+        session.downloadTask(with: req) { [weak self] tmpUrl, resp, err in
+            defer { session.finishTasksAndInvalidate() }
+            if let err = err {
+                self?.reply(id: id, ok: false, payload: err.localizedDescription)
+                return
+            }
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                self?.reply(id: id, ok: false, payload: "下载失败，官方服务器返回 HTTP \(http.statusCode)")
+                return
+            }
+            guard let tmpUrl = tmpUrl else {
+                self?.reply(id: id, ok: false, payload: "下载临时文件丢失")
+                return
+            }
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+            try? FileManager.default.removeItem(at: dest)
+            do {
+                try FileManager.default.moveItem(at: tmpUrl, to: dest)
+            } catch {
+                self?.reply(id: id, ok: false, payload: "保存临时文件失败：\(error.localizedDescription)")
+                return
+            }
+
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                guard status == .authorized || status == .limited else {
+                    try? FileManager.default.removeItem(at: dest)
+                    self?.reply(id: id, ok: false, payload: "请在系统设置中允许 MediaDrop 访问「照片」")
+                    return
+                }
+                PHPhotoLibrary.shared().performChanges({
+                    if isImage {
+                        PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: dest)
+                    } else {
+                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dest)
+                    }
+                }) { success, saveErr in
+                    try? FileManager.default.removeItem(at: dest)
+                    if success {
+                        self?.reply(id: id, ok: true, payload: ["message": "已保存到系统「照片」相册！"])
+                    } else {
+                        self?.reply(id: id, ok: false, payload: saveErr?.localizedDescription ?? "写入相册失败")
+                    }
+                }
+            }
+        }.resume()
+    }
+
+    private func handleApplyHotUpdate(id: String, params: [String: Any]) {
+        guard let baseRaw = params["baseUrl"] as? String else {
+            reply(id: id, ok: false, payload: "缺少更新源地址")
+            return
+        }
+        let base = baseRaw.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        guard let manifestUrl = URL(string: "\(base)/manifest.json?t=\(Int(Date().timeIntervalSince1970))") else {
+            reply(id: id, ok: false, payload: "无效更新源地址")
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let manifestData = try Data(contentsOf: manifestUrl)
+                guard let manifest = try JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
+                      let files = manifest["files"] as? [String] else {
+                    self.reply(id: id, ok: false, payload: "manifest.json 格式无效")
+                    return
+                }
+                let version = manifest["version"] as? String ?? "updated"
+                let fm = FileManager.default
+                let tmpDir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("web_hotupdate_tmp", isDirectory: true)
+                try? fm.removeItem(at: tmpDir)
+                try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+                for rawRel in files {
+                    let rel = rawRel.replacingOccurrences(of: "^/+", with: "", options: .regularExpression)
+                    if rel.contains("..") { continue }
+                    guard let fileUrl = URL(string: "\(base)/\(rel)?t=\(Int(Date().timeIntervalSince1970))") else { continue }
+                    let content = try Data(contentsOf: fileUrl)
+                    let dest = tmpDir.appendingPathComponent(rel)
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try content.write(to: dest)
+                }
+
+                let target = self.hotUpdateDir()
+                try? fm.removeItem(at: target)
+                try fm.moveItem(at: tmpDir, to: target)
+
+                let defaults = UserDefaults.standard
+                defaults.set(version, forKey: self.keyBundleVersion)
+                defaults.removeObject(forKey: self.keyLiveUrl)
+
+                self.reply(id: id, ok: true, payload: ["message": "热更新成功（\(version)），正在重载..."])
+                DispatchQueue.main.async {
+                    self.loadCurrentBundle()
+                }
+            } catch {
+                self.reply(id: id, ok: false, payload: "热更新失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func handleOpenLiveUrl(id: String, params: [String: Any]) {
+        guard let urlStr = params["url"] as? String, let url = URL(string: urlStr) else {
+            reply(id: id, ok: false, payload: "无效 URL")
+            return
+        }
+        UserDefaults.standard.set(urlStr, forKey: keyLiveUrl)
+        reply(id: id, ok: true, payload: ["ok": true])
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.load(URLRequest(url: url))
+        }
+    }
+
+    private func handleResetBuiltin(id: String) {
+        try? FileManager.default.removeItem(at: hotUpdateDir())
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: keyBundleVersion)
+        defaults.removeObject(forKey: keyLiveUrl)
+        reply(id: id, ok: true, payload: ["ok": true])
+        DispatchQueue.main.async { [weak self] in
+            self?.loadCurrentBundle()
+        }
+    }
+
+    private func handleOpenPlatformLogin(id: String, params: [String: Any]) {
+        let platform = (params["platform"] as? String ?? "instagram").lowercased()
+        let loginUrlStr = platform == "x"
+            ? "https://x.com/i/flow/login"
+            : "https://www.instagram.com/accounts/login/"
+        let cookieDomain = platform == "x" ? "x.com" : "instagram.com"
+        let title = platform == "x" ? "登录 X 官方账号" : "登录 Instagram 官方账号"
+        reply(id: id, ok: true, payload: ["ok": true])
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let url = URL(string: loginUrlStr) else { return }
+            let loginVC = PlatformLoginViewController(title: title, url: url, domain: cookieDomain) { cookie in
+                let valid = (platform == "instagram" && cookie.contains("sessionid="))
+                    || (platform == "x" && cookie.contains("auth_token=") && cookie.contains("ct0="))
+                let payload = valid ? cookie : ""
+                let data = (try? JSONSerialization.data(withJSONObject: [payload])) ?? Data()
+                let arr = String(data: data, encoding: .utf8) ?? "[\"\"]"
+                let quotedCookie = String(arr.dropFirst().dropLast())
+                let js = "window.__onPlatformCookie && window.__onPlatformCookie('\(platform)',\(quotedCookie));"
+                self.webView.evaluateJavaScript(js, completionHandler: nil)
+            }
+            let nav = UINavigationController(rootViewController: loginVC)
+            self.present(nav, animated: true)
+        }
+    }
+}
+
+private final class PlatformLoginViewController: UIViewController, WKNavigationDelegate {
+    private let targetUrl: URL
+    private let domain: String
+    private let onDone: (String) -> Void
+    private var loginWebView: WKWebView!
+
+    init(title: String, url: URL, domain: String, onDone: @escaping (String) -> Void) {
+        self.targetUrl = url
+        self.domain = domain
+        self.onDone = onDone
+        super.init(nibName: nil, bundle: nil)
+        self.title = title
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "取消", style: .plain, target: self, action: #selector(cancelTapped))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "完成并保存", style: .done, target: self, action: #selector(doneTapped))
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()
+        loginWebView = WKWebView(frame: view.bounds, configuration: cfg)
+        loginWebView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        loginWebView.navigationDelegate = self
+        view.addSubview(loginWebView)
+        loginWebView.load(URLRequest(url: targetUrl))
+    }
+
+    @objc private func cancelTapped() { dismiss(animated: true) }
+
+    @objc private func doneTapped() {
+        captureCookiesAndDismiss()
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if let scheme = navigationAction.request.url?.scheme?.lowercased(), scheme != "http" && scheme != "https" {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self = self else { return }
+            let matched = cookies.filter { $0.domain.contains(self.domain) }
+            let str = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            if (self.domain.contains("instagram") && str.contains("sessionid="))
+                || (self.domain.contains("x.com") && str.contains("auth_token=") && str.contains("ct0=")) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self.captureCookiesAndDismiss()
+                }
+            }
+        }
+    }
+
+    private func captureCookiesAndDismiss() {
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self = self else { return }
+            let matched = cookies.filter { $0.domain.contains(self.domain) }
+            let str = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            DispatchQueue.main.async {
+                self.dismiss(animated: true) {
+                    self.onDone(str)
+                }
+            }
+        }
+    }
+}
+
+private final class RedirectDelegate: NSObject, URLSessionTaskDelegate {
+    private let follow: Bool
+    init(follow: Bool) { self.follow = follow }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(follow ? request : nil)
+    }
+}

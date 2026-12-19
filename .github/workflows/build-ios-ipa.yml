@@ -1,0 +1,51 @@
+name: Build iOS IPA (Unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios/**"
+      - ".github/workflows/build-ios-ipa.yml"
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release .app
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project MediaDrop.xcodeproj \
+            -scheme MediaDrop \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Package unsigned .ipa
+        run: |
+          mkdir -p dist/Payload
+          cp -r ios/build/Build/Products/Release-iphoneos/MediaDrop.app dist/Payload/
+          cd dist
+          zip -r MediaDrop-unsigned.ipa Payload
+          ls -lh MediaDrop-unsigned.ipa
+
+      - name: Upload .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MediaDrop-iOS-unsigned-ipa
+          path: dist/MediaDrop-unsigned.ipa
+          retention-days: 30

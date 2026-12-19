@@ -1,0 +1,8 @@
+android/build/
+android/dist/
+ios/build/
+ios/dist/
+ios/MediaDrop.xcodeproj/
+__pycache__/
+*.pyc
+.DS_Store
