@@ -44,7 +44,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
-    private static final String SHELL_VERSION = "1.3.8";
+    private static final String SHELL_VERSION = "1.3.9";
     private static final String PREFS = "mediadrop_shell";
     private static final String KEY_BUNDLE_VER = "bundle_version";
     private static final String KEY_LIVE_URL = "live_url";

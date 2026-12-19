@@ -233,12 +233,23 @@
     throw lastErr || new Error('TikTok 官方页面解析失败，请确认链接有效且当前网络可访问 tiktok.com');
   }
 
+  function sliceScriptById(html, scriptId) {
+    const marker = 'id="' + scriptId + '"';
+    const idx = html.indexOf(marker);
+    if (idx < 0) return '';
+    const start = html.indexOf('>', idx + marker.length);
+    if (start < 0) return '';
+    const end = html.indexOf('</script>', start + 1);
+    if (end < 0) return '';
+    return html.slice(start + 1, end);
+  }
+
   function extractTikTokItemFromHtml(html) {
-    // 1. __UNIVERSAL_DATA_FOR_REHYDRATION__
-    const uniMatch = html.match(/<script\s+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/);
-    if (uniMatch) {
+    // 1. __UNIVERSAL_DATA_FOR_REHYDRATION__ (indexOf 切片，比大 HTML 正则更快)
+    const uniText = sliceScriptById(html, '__UNIVERSAL_DATA_FOR_REHYDRATION__');
+    if (uniText) {
       try {
-        const data = JSON.parse(uniMatch[1]);
+        const data = JSON.parse(uniText);
         const scope = data['__DEFAULT_SCOPE__'] || {};
         const detail = scope['webapp.video-detail'] || {};
         if (detail.itemInfo && detail.itemInfo.itemStruct) {
@@ -248,10 +259,10 @@
     }
 
     // 2. SIGI_STATE (兼容旧版/地区页面)
-    const sigiMatch = html.match(/<script\s+id="SIGI_STATE"[^>]*>([\s\S]*?)<\/script>/);
-    if (sigiMatch) {
+    const sigiText = sliceScriptById(html, 'SIGI_STATE');
+    if (sigiText) {
       try {
-        const data = JSON.parse(sigiMatch[1]);
+        const data = JSON.parse(sigiText);
         const itemModule = data.ItemModule || {};
         const keys = Object.keys(itemModule);
         if (keys.length) return itemModule[keys[0]];
@@ -266,7 +277,18 @@
     return m ? m[1] : '';
   }
 
-  async function fetchXGuestToken() {
+  const X_GUEST_CACHE_KEY = 'mediadrop_x_guest_v1';
+  const X_GUEST_TTL_MS = 2 * 60 * 60 * 1000;
+
+  async function fetchXGuestToken(forceRefresh) {
+    if (!forceRefresh) {
+      try {
+        const cached = JSON.parse(localStorage.getItem(X_GUEST_CACHE_KEY) || 'null');
+        if (cached && cached.token && Date.now() - (cached.ts || 0) < X_GUEST_TTL_MS) {
+          return cached.token;
+        }
+      } catch (_) {}
+    }
     const resp = await global.NativeBridge.httpFetch('https://api.x.com/1.1/guest/activate.json', {
       method: 'POST',
       headers: {
@@ -278,6 +300,9 @@
     if (!resp.ok) throw new Error('获取 X 官方 Guest Token 失败 (' + resp.status + ')');
     const json = JSON.parse(resp.text);
     if (!json.guest_token) throw new Error('X 官方未返回 guest_token');
+    try {
+      localStorage.setItem(X_GUEST_CACHE_KEY, JSON.stringify({ token: json.guest_token, ts: Date.now() }));
+    } catch (_) {}
     return json.guest_token;
   }
 
@@ -396,10 +421,17 @@
     const qids = getCachedXQueryIds();
     let lastErr = null;
     let saw404 = false;
+    let retriedGuest = false;
 
     for (const qid of qids) {
       try {
-        const out = await queryXTweetById(qid, tweetId, isLoggedIn, headers);
+        let out = await queryXTweetById(qid, tweetId, isLoggedIn, headers);
+        // 若缓存的 guest_token 失效，强制刷新一次再试
+        if (!out.ok && !isLoggedIn && !retriedGuest && (out.status === 401 || out.status === 403 || out.status === 429)) {
+          retriedGuest = true;
+          headers['X-Guest-Token'] = await fetchXGuestToken(true);
+          out = await queryXTweetById(qid, tweetId, isLoggedIn, headers);
+        }
         if (out.ok) {
           const parsed = extractXResultFromGraphql(out.json, tweetId, targetUrl);
           if (parsed) return parsed;
