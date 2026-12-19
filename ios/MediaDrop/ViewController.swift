@@ -6,7 +6,7 @@ import Photos
 /// 只需在 GitHub Actions 编译一次 .ipa；后续修改 X/Instagram/TikTok 解析逻辑与 UI
 /// 只需修改本地 web/ 目录并通过热更新同步，无需再上 GitHub 重新编译！
 final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate {
-    private let shellVersion = "1.3.5"
+    private let shellVersion = "1.3.8"
     private let keyBundleVersion = "mediadrop_bundle_version"
     private let keyLiveUrl = "mediadrop_live_url"
     private let defaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -15,7 +15,8 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 11/255, green: 14/255, blue: 20/255, alpha: 1)
+        let winBg = UIColor(red: 242/255, green: 242/255, blue: 247/255, alpha: 1)
+        view.backgroundColor = winBg
 
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
@@ -25,8 +26,8 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
         webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 11/255, green: 14/255, blue: 20/255, alpha: 1)
-        webView.scrollView.backgroundColor = webView.backgroundColor
+        webView.backgroundColor = winBg
+        webView.scrollView.backgroundColor = winBg
         webView.navigationDelegate = self
         view.addSubview(webView)
 
@@ -252,34 +253,10 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
             safeName += ".mp4"
         }
         let headers = params["headers"] as? [String: Any]
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+        try? FileManager.default.removeItem(at: dest)
 
-        var req = URLRequest(url: url, timeoutInterval: 60)
-        applyHeaders(&req, from: headers)
-
-        let session = URLSession(configuration: .ephemeral)
-        session.downloadTask(with: req) { [weak self] tmpUrl, resp, err in
-            defer { session.finishTasksAndInvalidate() }
-            if let err = err {
-                self?.reply(id: id, ok: false, payload: err.localizedDescription)
-                return
-            }
-            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                self?.reply(id: id, ok: false, payload: "下载失败，官方服务器返回 HTTP \(http.statusCode)")
-                return
-            }
-            guard let tmpUrl = tmpUrl else {
-                self?.reply(id: id, ok: false, payload: "下载临时文件丢失")
-                return
-            }
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
-            try? FileManager.default.removeItem(at: dest)
-            do {
-                try FileManager.default.moveItem(at: tmpUrl, to: dest)
-            } catch {
-                self?.reply(id: id, ok: false, payload: "保存临时文件失败：\(error.localizedDescription)")
-                return
-            }
-
+        let saveDestToPhotos: () -> Void = { [weak self] in
             PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
                 guard status == .authorized || status == .limited else {
                     try? FileManager.default.removeItem(at: dest)
@@ -300,6 +277,155 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
                         self?.reply(id: id, ok: false, payload: saveErr?.localizedDescription ?? "写入相册失败")
                     }
                 }
+            }
+        }
+
+        let singleStreamFallback: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.httpMaximumConnectionsPerHost = 6
+            cfg.timeoutIntervalForRequest = 30
+            let session = URLSession(configuration: cfg)
+            var req = URLRequest(url: url, timeoutInterval: 60)
+            req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            self.applyHeaders(&req, from: headers)
+            session.downloadTask(with: req) { [weak self] tmpUrl, resp, err in
+                defer { session.finishTasksAndInvalidate() }
+                if let err = err {
+                    self?.reply(id: id, ok: false, payload: err.localizedDescription)
+                    return
+                }
+                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    self?.reply(id: id, ok: false, payload: "下载失败，官方服务器返回 HTTP \(http.statusCode)")
+                    return
+                }
+                guard let tmpUrl = tmpUrl else {
+                    self?.reply(id: id, ok: false, payload: "下载临时文件丢失")
+                    return
+                }
+                do {
+                    try? FileManager.default.removeItem(at: dest)
+                    try FileManager.default.moveItem(at: tmpUrl, to: dest)
+                    saveDestToPhotos()
+                } catch {
+                    self?.reply(id: id, ok: false, payload: "保存临时文件失败：\(error.localizedDescription)")
+                }
+            }.resume()
+        }
+
+        if isImage {
+            singleStreamFallback()
+            return
+        }
+
+        // 视频优先尝试 4 线程 HTTP Range 并发分段下载（>= 1MB 且官方 CDN 支持 206）
+        tryParallelRangeDownload(url: url, headers: headers, dest: dest) { ok in
+            if ok {
+                saveDestToPhotos()
+            } else {
+                try? FileManager.default.removeItem(at: dest)
+                singleStreamFallback()
+            }
+        }
+    }
+
+    private func tryParallelRangeDownload(url: URL, headers: [String: Any]?, dest: URL, completion: @escaping (Bool) -> Void) {
+        let probeCfg = URLSessionConfiguration.ephemeral
+        probeCfg.httpMaximumConnectionsPerHost = 6
+        probeCfg.timeoutIntervalForRequest = 12
+        let probeSession = URLSession(configuration: probeCfg)
+        var probeReq = URLRequest(url: url, timeoutInterval: 12)
+        probeReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        probeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        applyHeaders(&probeReq, from: headers)
+
+        probeSession.dataTask(with: probeReq) { [weak self] _, resp, err in
+            defer { probeSession.finishTasksAndInvalidate() }
+            guard let self = self,
+                  err == nil,
+                  let http = resp as? HTTPURLResponse,
+                  http.statusCode == 206,
+                  let rangeHeader = http.value(forHTTPHeaderField: "Content-Range"),
+                  let slashIdx = rangeHeader.lastIndex(of: "/") else {
+                completion(false)
+                return
+            }
+            let totalStr = rangeHeader[rangeHeader.index(after: slashIdx)...].trimmingCharacters(in: .whitespaces)
+            guard let totalLen = Int64(totalStr), totalLen >= 1024 * 1024 else {
+                completion(false)
+                return
+            }
+            let finalUrl = http.url ?? url
+
+            let fm = FileManager.default
+            fm.createFile(atPath: dest.path, contents: nil)
+            guard let initHandle = try? FileHandle(forWritingTo: dest) else {
+                completion(false)
+                return
+            }
+            do {
+                try initHandle.truncate(atOffset: UInt64(totalLen))
+                try initHandle.close()
+            } catch {
+                try? initHandle.close()
+                completion(false)
+                return
+            }
+
+            let threads = 4
+            let chunkSize = (totalLen + Int64(threads) - 1) / Int64(threads)
+            let dlCfg = URLSessionConfiguration.ephemeral
+            dlCfg.httpMaximumConnectionsPerHost = 6
+            dlCfg.timeoutIntervalForRequest = 45
+            let dlSession = URLSession(configuration: dlCfg)
+
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var failed = false
+
+            for i in 0..<threads {
+                let start = Int64(i) * chunkSize
+                let end = min(totalLen - 1, start + chunkSize - 1)
+                if start > end { continue }
+
+                group.enter()
+                var req = URLRequest(url: finalUrl, timeoutInterval: 45)
+                req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                self.applyHeaders(&req, from: headers)
+
+                dlSession.downloadTask(with: req) { tmpUrl, r, e in
+                    defer { group.leave() }
+                    guard e == nil,
+                          let h = r as? HTTPURLResponse,
+                          h.statusCode == 206 || h.statusCode == 200,
+                          let tmpUrl = tmpUrl,
+                          let chunkData = try? Data(contentsOf: tmpUrl, options: .mappedIfSafe),
+                          Int64(chunkData.count) == (end - start + 1) else {
+                        lock.lock(); failed = true; lock.unlock()
+                        return
+                    }
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if failed { return }
+                    guard let fh = try? FileHandle(forWritingTo: dest) else {
+                        failed = true
+                        return
+                    }
+                    defer { try? fh.close() }
+                    do {
+                        try fh.seek(toOffset: UInt64(start))
+                        try fh.write(contentsOf: chunkData)
+                    } catch {
+                        failed = true
+                    }
+                }.resume()
+            }
+
+            group.notify(queue: .global(qos: .userInitiated)) {
+                dlSession.finishTasksAndInvalidate()
+                let fileSize = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+                completion(!failed && fileSize == totalLen)
             }
         }.resume()
     }

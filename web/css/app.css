@@ -4,7 +4,7 @@
  */
 
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
 
   --bg-grouped: #f2f2f7;
   --bg-cell: #ffffff;
@@ -30,29 +30,6 @@
   --radius-lg: 20px;
 
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg-grouped: #000000;
-    --bg-cell: #1c1c1e;
-    --label: #ffffff;
-    --label-2: rgba(235, 235, 245, 0.62);
-    --label-3: rgba(235, 235, 245, 0.32);
-    --placeholder: rgba(235, 235, 245, 0.45);
-    --separator: rgba(84, 84, 88, 0.55);
-
-    --fill: rgba(120, 120, 128, 0.28);
-    --fill-2: rgba(120, 120, 128, 0.2);
-    --switch-off: #39393d;
-
-    --accent: #0a84ff;
-    --accent-fill: #0974df;
-    --accent-text: #3f9eff;
-    --red: #ff453a;
-    --green: #30d158;
-    --orange: #ff9f0a;
-  }
 }
 
 * {
@@ -594,13 +571,6 @@ html, body {
   -webkit-backdrop-filter: blur(12px);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
   transition: opacity 0.2s ease, transform 0.2s ease;
-}
-
-@media (prefers-color-scheme: dark) {
-  .toast {
-    background: rgba(44, 44, 46, 0.92);
-    border: 0.5px solid rgba(255, 255, 255, 0.12);
-  }
 }
 
 .hidden {

@@ -44,7 +44,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
-    private static final String SHELL_VERSION = "1.3.5";
+    private static final String SHELL_VERSION = "1.3.8";
     private static final String PREFS = "mediadrop_shell";
     private static final String KEY_BUNDLE_VER = "bundle_version";
     private static final String KEY_LIVE_URL = "live_url";
@@ -78,9 +78,28 @@ public class MainActivity extends Activity {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
 
-        webView.setBackgroundColor(0xFF000000);
+        webView.setBackgroundColor(0xFFF2F2F7);
         webView.setWebChromeClient(new WebChromeClient());
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
+                String u = request != null && request.getUrl() != null ? request.getUrl().toString() : "";
+                if (u.startsWith("file://")) return false;
+                String liveUrl = prefs.getString(KEY_LIVE_URL, "");
+                if (liveUrl != null && !liveUrl.isEmpty() && u.startsWith(liveUrl)) return false;
+                // 严禁主 WebView 跳转外部 App（如 tiktok:// / snssdk*:// / intent:// / App Links）
+                return true;
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                if (url != null && url.startsWith("file://")) return false;
+                String liveUrl = prefs.getString(KEY_LIVE_URL, "");
+                if (url != null && liveUrl != null && !liveUrl.isEmpty() && url.startsWith(liveUrl)) return false;
+                return true;
+            }
+
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
@@ -349,6 +368,7 @@ public class MainActivity extends Activity {
         String cur = params.getString("url");
         JSONObject headers = params.optJSONObject("headers");
         for (int i = 0; i < 6; i++) {
+            if (!cur.startsWith("http://") && !cur.startsWith("https://")) break;
             HttpURLConnection conn = (HttpURLConnection) new URL(cur).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(10000);
@@ -358,7 +378,9 @@ public class MainActivity extends Activity {
             String loc = conn.getHeaderField("Location");
             conn.disconnect();
             if (loc != null && !loc.isEmpty() && code >= 300 && code < 400) {
-                cur = new URL(new URL(cur), loc).toString();
+                String next = new URL(new URL(cur), loc).toString();
+                if (!next.startsWith("http://") && !next.startsWith("https://")) break;
+                cur = next;
             } else {
                 break;
             }
@@ -383,18 +405,140 @@ public class MainActivity extends Activity {
         }
         String mime = isImage ? "image/jpeg" : "video/mp4";
 
-        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(60000);
-        conn.setInstanceFollowRedirects(true);
-        applyHeaders(conn, headers);
-
-        int code = conn.getResponseCode();
-        if (code < 200 || code >= 300) {
-            conn.disconnect();
-            throw new Exception("下载失败，官方服务器返回 HTTP " + code);
+        // 先尝试 Range 4 线程并发分段下载（视频 >= 1MB 且官方 CDN 支持 206）
+        File fastTmp = null;
+        if (!isImage) {
+            fastTmp = tryParallelRangeDownload(urlStr, headers);
         }
 
+        if (fastTmp != null && fastTmp.exists()) {
+            try {
+                writeFileToGallery(fastTmp, safeName, mime, isImage);
+            } finally {
+                fastTmp.delete();
+            }
+        } else {
+            // 单流高速回退（64KB 缓冲 + 关闭无谓压缩协商）
+            HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(60000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            applyHeaders(conn, headers);
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                conn.disconnect();
+                throw new Exception("下载失败，官方服务器返回 HTTP " + code);
+            }
+
+            try (InputStream is = new BufferedInputStream(conn.getInputStream(), 65536)) {
+                writeStreamToGallery(is, safeName, mime, isImage);
+            } finally {
+                conn.disconnect();
+            }
+        }
+
+        JSONObject res = new JSONObject();
+        res.put("message", "已保存到相册 MediaDrop/" + safeName);
+        reply(id, true, res);
+    }
+
+    private File tryParallelRangeDownload(String urlStr, JSONObject headers) {
+        try {
+            // 探测是否支持 206 Partial Content 并解析最终重定向 URL 与总字节数
+            HttpURLConnection probe = (HttpURLConnection) new URL(urlStr).openConnection();
+            probe.setConnectTimeout(10000);
+            probe.setReadTimeout(10000);
+            probe.setInstanceFollowRedirects(true);
+            probe.setRequestProperty("Accept-Encoding", "identity");
+            probe.setRequestProperty("Range", "bytes=0-0");
+            applyHeaders(probe, headers);
+            int code = probe.getResponseCode();
+            String contentRange = probe.getHeaderField("Content-Range");
+            String finalUrl = probe.getURL() != null ? probe.getURL().toString() : urlStr;
+            probe.disconnect();
+
+            if (code != 206 || contentRange == null || !contentRange.contains("/")) {
+                return null;
+            }
+            String totalStr = contentRange.substring(contentRange.lastIndexOf('/') + 1).trim();
+            long totalLen = Long.parseLong(totalStr);
+            if (totalLen < 1024 * 1024) {
+                return null;
+            }
+
+            final int threads = 4;
+            final File tmp = new File(getCacheDir(), "dl_" + System.nanoTime() + ".mp4");
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(tmp, "rw")) {
+                raf.setLength(totalLen);
+            }
+
+            final long chunkSize = (totalLen + threads - 1) / threads;
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(threads);
+            final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+            for (int i = 0; i < threads; i++) {
+                final long start = i * chunkSize;
+                final long end = Math.min(totalLen - 1, start + chunkSize - 1);
+                if (start > end) {
+                    latch.countDown();
+                    continue;
+                }
+                pool.execute(() -> {
+                    HttpURLConnection c = null;
+                    try {
+                        c = (HttpURLConnection) new URL(finalUrl).openConnection();
+                        c.setConnectTimeout(12000);
+                        c.setReadTimeout(45000);
+                        c.setInstanceFollowRedirects(true);
+                        c.setRequestProperty("Accept-Encoding", "identity");
+                        c.setRequestProperty("Range", "bytes=" + start + "-" + end);
+                        applyHeaders(c, headers);
+                        int rc = c.getResponseCode();
+                        if (rc != 206 && rc != 200) {
+                            failed.set(true);
+                            return;
+                        }
+                        try (InputStream is = new BufferedInputStream(c.getInputStream(), 65536);
+                             java.io.RandomAccessFile raf = new java.io.RandomAccessFile(tmp, "rw")) {
+                            raf.seek(start);
+                            byte[] buf = new byte[65536];
+                            long remaining = end - start + 1;
+                            int n;
+                            while (remaining > 0 && !failed.get() && (n = is.read(buf, 0, (int) Math.min(buf.length, remaining))) != -1) {
+                                raf.write(buf, 0, n);
+                                remaining -= n;
+                            }
+                            if (remaining != 0) failed.set(true);
+                        }
+                    } catch (Throwable t) {
+                        failed.set(true);
+                    } finally {
+                        if (c != null) c.disconnect();
+                        latch.countDown();
+                    }
+                });
+            }
+
+            boolean done = latch.await(90, java.util.concurrent.TimeUnit.SECONDS);
+            if (!done || failed.get() || tmp.length() != totalLen) {
+                tmp.delete();
+                return null;
+            }
+            return tmp;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void writeFileToGallery(File src, String safeName, String mime, boolean isImage) throws Exception {
+        try (InputStream is = new BufferedInputStream(new java.io.FileInputStream(src), 65536)) {
+            writeStreamToGallery(is, safeName, mime, isImage);
+        }
+    }
+
+    private void writeStreamToGallery(InputStream is, String safeName, String mime, boolean isImage) throws Exception {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = getContentResolver();
             ContentValues values = new ContentValues();
@@ -407,15 +551,12 @@ public class MainActivity extends Activity {
                     : MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
             Uri itemUri = resolver.insert(collection, values);
             if (itemUri == null) throw new Exception("创建相册文件失败");
-            try (InputStream is = new BufferedInputStream(conn.getInputStream());
-                 OutputStream os = resolver.openOutputStream(itemUri)) {
-                byte[] buf = new byte[16384];
+            try (OutputStream os = resolver.openOutputStream(itemUri)) {
+                byte[] buf = new byte[65536];
                 int n;
                 while ((n = is.read(buf)) != -1) {
                     os.write(buf, 0, n);
                 }
-            } finally {
-                conn.disconnect();
             }
         } else {
             File baseDir = Environment.getExternalStoragePublicDirectory(
@@ -423,22 +564,15 @@ public class MainActivity extends Activity {
             File dir = new File(baseDir, "MediaDrop");
             if (!dir.exists()) dir.mkdirs();
             File out = new File(dir, safeName);
-            try (InputStream is = new BufferedInputStream(conn.getInputStream());
-                 FileOutputStream os = new FileOutputStream(out)) {
-                byte[] buf = new byte[16384];
+            try (FileOutputStream os = new FileOutputStream(out)) {
+                byte[] buf = new byte[65536];
                 int n;
                 while ((n = is.read(buf)) != -1) {
                     os.write(buf, 0, n);
                 }
-            } finally {
-                conn.disconnect();
             }
             MediaScannerConnection.scanFile(this, new String[]{out.getAbsolutePath()}, new String[]{mime}, null);
         }
-
-        JSONObject res = new JSONObject();
-        res.put("message", "已保存到相册 MediaDrop/" + safeName);
-        reply(id, true, res);
     }
 
     private void handleApplyHotUpdate(String id, JSONObject params) throws Exception {
