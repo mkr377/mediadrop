@@ -101,136 +101,320 @@
     return pairs.join('; ');
   }
 
+  function mergeCookieStrings(base, extra) {
+    const map = new Map();
+    const add = (str) => {
+      if (!str) return;
+      for (const part of String(str).split(';')) {
+        const idx = part.indexOf('=');
+        if (idx <= 0) continue;
+        const k = part.slice(0, idx).trim();
+        const v = part.slice(idx + 1).trim();
+        if (k && v !== '') map.set(k, v);
+      }
+    };
+    add(base);
+    add(extra);
+    const out = [];
+    map.forEach((v, k) => out.push(k + '=' + v));
+    return out.join('; ');
+  }
+
   // ==================== 1. TikTok 官方直连 ====================
   function extractTikTokId(url) {
     const m = String(url || '').match(/\/(?:video|photo)\/(\d{15,22})/);
     return m ? m[1] : '';
   }
 
-  async function parseTikTok(inputUrl) {
+  function buildTikTokCanonicalUrl(url, videoId) {
+    const m = String(url || '').match(/\/(@[^/?#]+)\/(video|photo)\/(\d{15,22})/i);
+    if (m) {
+      return 'https://www.tiktok.com/' + m[1] + '/' + m[2].toLowerCase() + '/' + m[3];
+    }
+    if (videoId) {
+      return 'https://www.tiktok.com/@_/video/' + videoId;
+    }
+    return url;
+  }
+
+  function filterTikTokCoreCookie(cookieStr) {
+    if (!cookieStr) return '';
+    const keep = new Set([
+      'sessionid',
+      'sessionid_ss',
+      'sid_tt',
+      'sid_guard',
+      'uid_tt',
+      'uid_tt_ss',
+      'sid_ucp_v1',
+      'ssid_ucp_v1',
+      'cmpl_token',
+      'tt_csrf_token',
+      'store-idc',
+      'store-country-code',
+      'store-country-sign',
+    ]);
+    const out = [];
+    for (const part of String(cookieStr).split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (keep.has(k) && v !== '') out.push(k + '=' + v);
+    }
+    return out.join('; ');
+  }
+
+  function extractTikTokMediaFromItem(item, videoId, dlHeaders) {
+    const desc = item.desc || 'TikTok 无水印视频';
+    const author = (item.author && (item.author.nickname || item.author.uniqueId)) || '';
+    const baseName = sanitizeFilename((author ? author + '_' : '') + desc, 'tiktok_' + (item.id || videoId));
+    const media = [];
+
+    // 图文帖子 (imagePost)
+    if (item.imagePost && Array.isArray(item.imagePost.images) && item.imagePost.images.length) {
+      item.imagePost.images.forEach((img, idx) => {
+        const imageObj = img.imageURL || img.imageUrl || {};
+        const urlList = imageObj.urlList || imageObj.UrlList || [];
+        const imgUrl = urlList[0] || '';
+        if (imgUrl) {
+          media.push({
+            type: 'image',
+            label: '原图 ' + (idx + 1),
+            meta: img.imageWidth && img.imageHeight ? img.imageWidth + '×' + img.imageHeight : '无水印原图',
+            url: imgUrl,
+            thumb: imgUrl,
+            filename: baseName + '_' + (idx + 1) + '.jpg',
+            headers: dlHeaders,
+          });
+        }
+      });
+    }
+
+    // 视频无水印流 (playAddr / PlayAddrStruct / bitrateInfo)
+    const vid = item.video || {};
+    const cover = vid.cover || vid.originCover || vid.dynamicCover || '';
+    const seen = new Set();
+
+    if (Array.isArray(vid.bitrateInfo) && vid.bitrateInfo.length) {
+      const sorted = vid.bitrateInfo
+        .slice()
+        .sort((a, b) => (b.Bitrate || b.bitrate || 0) - (a.Bitrate || a.bitrate || 0));
+      for (const bi of sorted) {
+        const playAddrObj = bi.PlayAddr || bi.playAddr || {};
+        const urls = Array.isArray(playAddrObj.UrlList)
+          ? playAddrObj.UrlList
+          : Array.isArray(playAddrObj.urlList)
+          ? playAddrObj.urlList
+          : [];
+        const bestUrl = urls.find((u) => u && u.startsWith('http') && !u.includes('watermark=1')) || urls[0];
+        if (!bestUrl || seen.has(bestUrl)) continue;
+        seen.add(bestUrl);
+        const gear = bi.GearName || bi.gearName || '无水印视频';
+        const dataSize = playAddrObj.DataSize || playAddrObj.dataSize || 0;
+        const sizeMb = dataSize ? (dataSize / 1048576).toFixed(1) + ' MB' : '';
+        const metaParts = [bi.CodecType || bi.codecType || '', formatBitrate(bi.Bitrate || bi.bitrate), sizeMb].filter(Boolean);
+        media.push({
+          type: 'video',
+          label: media.length === 0 ? '最高清无水印 (' + gear + ')' : gear,
+          meta: metaParts.join(' · ') || 'TikTok 官方无水印流',
+          url: bestUrl,
+          thumb: cover,
+          filename: baseName + '.mp4',
+          headers: dlHeaders,
+        });
+        if (media.filter((m) => m.type === 'video').length >= 3) break;
+      }
+    }
+
+    const rawPlayAddr =
+      typeof vid.playAddr === 'string'
+        ? vid.playAddr
+        : (vid.playAddr && (vid.playAddr.UrlList || vid.playAddr.urlList || [])[0]) ||
+          (vid.PlayAddrStruct && (vid.PlayAddrStruct.UrlList || vid.PlayAddrStruct.urlList || [])[0]) ||
+          '';
+    if (rawPlayAddr && !seen.has(rawPlayAddr)) {
+      seen.add(rawPlayAddr);
+      media.unshift({
+        type: 'video',
+        label: '默认无水印 MP4',
+        meta: (vid.width && vid.height ? vid.width + '×' + vid.height + ' · ' : '') + (vid.duration ? vid.duration + 's' : '官方 playAddr'),
+        url: rawPlayAddr,
+        thumb: cover,
+        filename: baseName + '.mp4',
+        headers: dlHeaders,
+      });
+    }
+
+    return { desc, author, media };
+  }
+
+  async function parseTikTok(inputUrl, config) {
     let targetUrl = inputUrl;
     if (!extractTikTokId(targetUrl)) {
       targetUrl = await global.NativeBridge.resolveUrl(targetUrl, { 'User-Agent': IPHONE_UA });
     }
     const videoId = extractTikTokId(targetUrl);
-    const pageCandidates = [];
-    if (videoId) {
-      pageCandidates.push('https://www.tiktok.com/@_/video/' + videoId);
+    const tiktokCookie = ((config && config.tiktokCookie) || '').replace(/[\r\n]+/g, ' ').trim();
+    const hasTiktokSession =
+      tiktokCookie.includes('sessionid=') ||
+      tiktokCookie.includes('sessionid_ss=') ||
+      tiktokCookie.includes('sid_tt=') ||
+      tiktokCookie.includes('sid_guard=');
+    const coreCookie = hasTiktokSession ? filterTikTokCoreCookie(tiktokCookie) : '';
+
+    const primaryUrl = buildTikTokCanonicalUrl(targetUrl, videoId);
+    const fallbackUrl = videoId ? 'https://www.tiktok.com/@_/video/' + videoId : targetUrl;
+
+    // 构造请求计划：有登录态时先试精简核心 Cookie（避免手机 WebView 附加 Cookie 与桌面 UA 冲突），再试完整 Cookie，最后匿名兜底保证公开视频可用
+    const attempts = [];
+    if (hasTiktokSession) {
+      if (coreCookie) {
+        attempts.push({ tag: 'core', url: primaryUrl, cookie: coreCookie });
+      }
+      if (tiktokCookie !== coreCookie) {
+        attempts.push({ tag: 'full', url: primaryUrl, cookie: tiktokCookie });
+      }
+      attempts.push({ tag: 'anon', url: primaryUrl, cookie: '' });
+    } else {
+      attempts.push({ tag: 'anon', url: primaryUrl, cookie: '' });
+      if (fallbackUrl && fallbackUrl !== primaryUrl) {
+        attempts.push({ tag: 'anon2', url: fallbackUrl, cookie: '' });
+      }
     }
-    pageCandidates.push(targetUrl);
 
-    let lastErr = null;
-    for (const pageUrl of pageCandidates) {
+    const diag = [];
+    if (!videoId) diag.push('no_vid');
+    let classifiedInfo = null;
+    let privateInfo = false;
+    let takeDownCode = 0;
+    let sawCaptcha = false;
+    let lastStatusErr = '';
+
+    for (const att of attempts) {
       try {
-        const resp = await global.NativeBridge.httpFetch(pageUrl, {
-          headers: {
-            'User-Agent': DESKTOP_UA,
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Referer': 'https://www.tiktok.com/',
-          },
+        let isTiktokHost = false;
+        try {
+          const h = new URL(att.url).hostname.toLowerCase();
+          isTiktokHost = h === 'tiktok.com' || h.endsWith('.tiktok.com');
+        } catch (_) {
+          isTiktokHost = att.url.toLowerCase().includes('tiktok.com');
+        }
+        const reqCookie = att.cookie && isTiktokHost ? att.cookie : '';
+        const pageHeaders = {
+          'User-Agent': DESKTOP_UA,
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Referer': 'https://www.tiktok.com/',
+        };
+        if (reqCookie) {
+          pageHeaders['Cookie'] = reqCookie;
+        }
+        const resp = await global.NativeBridge.httpFetch(att.url, {
+          headers: pageHeaders,
         });
-        if (!resp.ok || !resp.text) continue;
+        if (!resp.ok || !resp.text) {
+          diag.push(att.tag + ':http=' + resp.status + ',len=' + (resp.text ? resp.text.length : 0));
+          continue;
+        }
 
-        const cookieHeader = mergeCookies(resp.setCookie);
+        const respCookie = mergeCookies(resp.setCookie);
+        const cookieHeader = mergeCookieStrings(reqCookie, respCookie);
         const dlHeaders = {
           'User-Agent': DESKTOP_UA,
           'Referer': 'https://www.tiktok.com/',
         };
         if (cookieHeader) dlHeaders['Cookie'] = cookieHeader;
 
-        const item = extractTikTokItemFromHtml(resp.text);
+        const extracted = extractTikTokDetailFromHtml(resp.text);
+        const item = extracted.item;
+        const detail = extracted.detail || {};
+
         if (!item) {
-          if (resp.text.includes('captcha') || resp.text.includes('verify-ele')) {
-            lastErr = new Error('TikTok 官方触发了人机验证，请稍后重试或切换网络');
+          const lowHtml = resp.text.toLowerCase();
+          if (lowHtml.includes('verify-ele') || lowHtml.includes('tt-captcha') || lowHtml.includes('captcha')) {
+            sawCaptcha = true;
+            diag.push(att.tag + ':captcha');
+          } else if (detail.statusCode && detail.statusCode !== 0) {
+            lastStatusErr =
+              'statusCode=' + detail.statusCode + (detail.statusMsg ? '：' + detail.statusMsg : '');
+            diag.push(att.tag + ':sc=' + detail.statusCode);
+          } else if (extracted.hasUni) {
+            const ks = (extracted.scopeKeys || []).slice(0, 6).join('|');
+            diag.push(att.tag + ':no_item(' + (ks || 'empty_scope') + ')');
+          } else {
+            const tm = resp.text.match(/<title[^>]*>([^<]{1,40})<\/title>/i);
+            const titleHint = tm ? tm[1].trim() : '';
+            diag.push(att.tag + ':no_uni(len=' + resp.text.length + (titleHint ? ',' + titleHint : '') + ')');
           }
           continue;
         }
 
-        const desc = item.desc || 'TikTok 无水印视频';
-        const author = (item.author && (item.author.nickname || item.author.uniqueId)) || '';
-        const baseName = sanitizeFilename((author ? author + '_' : '') + desc, 'tiktok_' + (item.id || videoId));
-        const media = [];
-
-        // 图文帖子 (imagePost)
-        if (item.imagePost && Array.isArray(item.imagePost.images) && item.imagePost.images.length) {
-          item.imagePost.images.forEach((img, idx) => {
-            const urlList = (img.imageURL && img.imageURL.urlList) || [];
-            const imgUrl = urlList[0] || '';
-            if (imgUrl) {
-              media.push({
-                type: 'image',
-                label: '原图 ' + (idx + 1),
-                meta: img.imageWidth && img.imageHeight ? img.imageWidth + '×' + img.imageHeight : '无水印原图',
-                url: imgUrl,
-                thumb: imgUrl,
-                filename: baseName + '_' + (idx + 1) + '.jpg',
-                headers: dlHeaders,
-              });
-            }
-          });
+        const { desc, author, media } = extractTikTokMediaFromItem(item, videoId, dlHeaders);
+        if (media.length) {
+          return {
+            platform: 'tiktok',
+            platformLabel: 'TikTok',
+            author: author ? '@' + (item.author.uniqueId || author) : '',
+            title: desc,
+            sourceUrl: att.url,
+            media,
+          };
         }
 
-        // 视频无水印流 (playAddr / bitrateInfo)
-        const vid = item.video || {};
-        const cover = vid.cover || vid.originCover || vid.dynamicCover || '';
-        const seen = new Set();
-
-        if (Array.isArray(vid.bitrateInfo) && vid.bitrateInfo.length) {
-          const sorted = vid.bitrateInfo.slice().sort((a, b) => (b.Bitrate || 0) - (a.Bitrate || 0));
-          for (const bi of sorted) {
-            const playAddrObj = bi.PlayAddr || {};
-            const urls = playAddrObj.UrlList || [];
-            const bestUrl = urls.find((u) => u && u.startsWith('http') && !u.includes('watermark=1')) || urls[0];
-            if (!bestUrl || seen.has(bestUrl)) continue;
-            seen.add(bestUrl);
-            const gear = bi.GearName || '无水印视频';
-            const sizeMb = playAddrObj.DataSize ? (playAddrObj.DataSize / 1048576).toFixed(1) + ' MB' : '';
-            const metaParts = [bi.CodecType || '', formatBitrate(bi.Bitrate), sizeMb].filter(Boolean);
-            media.push({
-              type: 'video',
-              label: media.length === 0 ? '最高清无水印 (' + gear + ')' : gear,
-              meta: metaParts.join(' · ') || 'TikTok 官方无水印流',
-              url: bestUrl,
-              thumb: cover,
-              filename: baseName + '.mp4',
-              headers: dlHeaders,
-            });
-            if (media.filter((m) => m.type === 'video').length >= 3) break;
-          }
-        }
-
-        if (vid.playAddr && !seen.has(vid.playAddr)) {
-          seen.add(vid.playAddr);
-          media.unshift({
-            type: 'video',
-            label: '默认无水印 MP4',
-            meta: (vid.width && vid.height ? vid.width + '×' + vid.height + ' · ' : '') + (vid.duration ? vid.duration + 's' : '官方 playAddr'),
-            url: vid.playAddr,
-            thumb: cover,
-            filename: baseName + '.mp4',
-            headers: dlHeaders,
-          });
-        }
-
-        if (!media.length) {
-          lastErr = new Error('已读取 TikTok 官方页面，但未找到可下载的无水印媒体地址');
+        if (item.isContentClassified) {
+          classifiedInfo = {
+            code: item.ContentClassificationReason || '',
+            withSession: !!reqCookie,
+          };
+          diag.push(att.tag + ':classified(' + (classifiedInfo.code || 'yes') + ')');
+          // 若带 Cookie 仍被分级拦截，不必再匿名请求
+          if (reqCookie && att.tag === 'full') break;
           continue;
         }
-
-        return {
-          platform: 'tiktok',
-          platformLabel: 'TikTok',
-          author: author ? '@' + (item.author.uniqueId || author) : '',
-          title: desc,
-          sourceUrl: pageUrl,
-          media,
-        };
+        if (item.privateItem || item.secret || item.forFriend) {
+          privateInfo = true;
+          diag.push(att.tag + ':private');
+          continue;
+        }
+        if (item.takeDown) {
+          takeDownCode = item.takeDown;
+          diag.push(att.tag + ':takedown=' + item.takeDown);
+          break;
+        }
+        diag.push(att.tag + ':empty_media');
       } catch (err) {
-        lastErr = err;
+        diag.push(att.tag + ':err=' + ((err && err.message) || 'unknown').slice(0, 40));
       }
     }
-    throw lastErr || new Error('TikTok 官方页面解析失败，请确认链接有效且当前网络可访问 tiktok.com');
+
+    const diagStr = diag.length ? ' [' + diag.join('; ') + ']' : '';
+    if (classifiedInfo) {
+      const code = classifiedInfo.code ? '，原因码 ' + classifiedInfo.code : '';
+      throw new Error(
+        (hasTiktokSession
+          ? '该 TikTok 视频受官方内容分级限制' + code + '，携带当前 Cookie 仍未下发视频流（可能账号未满足观看条件或需重新登录）'
+          : '该 TikTok 视频受官方内容分级限制' + code + '，匿名网页端未下发视频流（可在设置中登录或导入 TikTok Cookie 后重试）') +
+          diagStr
+      );
+    }
+    if (privateInfo) {
+      throw new Error(
+        (hasTiktokSession
+          ? '该 TikTok 视频为私密或仅好友可见，当前账号无权限读取'
+          : '该 TikTok 视频为私密或仅好友可见，无法匿名读取') + diagStr
+      );
+    }
+    if (takeDownCode) {
+      throw new Error('该 TikTok 视频已被下架或限制访问（takeDown=' + takeDownCode + '）' + diagStr);
+    }
+    if (sawCaptcha) {
+      throw new Error('TikTok 官方触发了人机验证，请稍后重试或切换网络' + diagStr);
+    }
+    if (lastStatusErr) {
+      throw new Error('TikTok 官方未返回视频数据（' + lastStatusErr + '）' + diagStr);
+    }
+    throw new Error('TikTok 官方页面解析失败，请确认链接有效且当前网络可访问 tiktok.com' + diagStr);
   }
 
   function sliceScriptById(html, scriptId) {
@@ -244,18 +428,22 @@
     return html.slice(start + 1, end);
   }
 
-  function extractTikTokItemFromHtml(html) {
+  function extractTikTokDetailFromHtml(html) {
     // 1. __UNIVERSAL_DATA_FOR_REHYDRATION__ (indexOf 切片，比大 HTML 正则更快)
     const uniText = sliceScriptById(html, '__UNIVERSAL_DATA_FOR_REHYDRATION__');
     if (uniText) {
       try {
         const data = JSON.parse(uniText);
         const scope = data['__DEFAULT_SCOPE__'] || {};
-        const detail = scope['webapp.video-detail'] || {};
+        const scopeKeys = Object.keys(scope);
+        const detail = scope['webapp.video-detail'] || scope['webapp.reflow.video.detail'] || {};
         if (detail.itemInfo && detail.itemInfo.itemStruct) {
-          return detail.itemInfo.itemStruct;
+          return { item: detail.itemInfo.itemStruct, detail, hasUni: true, scopeKeys };
         }
-      } catch (_) {}
+        return { item: null, detail, hasUni: true, scopeKeys };
+      } catch (_) {
+        return { item: null, detail: {}, hasUni: true, scopeKeys: ['json_err'] };
+      }
     }
 
     // 2. SIGI_STATE (兼容旧版/地区页面)
@@ -265,10 +453,10 @@
         const data = JSON.parse(sigiText);
         const itemModule = data.ItemModule || {};
         const keys = Object.keys(itemModule);
-        if (keys.length) return itemModule[keys[0]];
+        if (keys.length) return { item: itemModule[keys[0]], detail: {}, hasUni: false, scopeKeys: ['SIGI_STATE'] };
       } catch (_) {}
     }
-    return null;
+    return { item: null, detail: {}, hasUni: false, scopeKeys: [] };
   }
 
   // ==================== 2. X / Twitter 官方直连 ====================
@@ -440,7 +628,15 @@
           lastErr = new Error('X 官方 GraphQL 返回 HTTP ' + out.status);
         }
       } catch (err) {
-        if (err && err.message && err.message.includes('不包含视频或图片')) throw err;
+        if (
+          err &&
+          err.message &&
+          (err.message.includes('不包含视频或图片') ||
+            err.message.includes('当前不可访问') ||
+            err.message.includes('未找到可直下'))
+        ) {
+          throw err;
+        }
         lastErr = err;
       }
     }
@@ -456,39 +652,116 @@
       }
     }
 
-    throw lastErr || new Error('X 官方接口未返回媒体内容（可能是受保护/敏感内容，可在设置中填入 X 官方 Cookie 重试）');
+    throw lastErr || new Error('X 官方接口未返回媒体内容（可能是受保护/敏感内容，可在设置中登录或填入 X 官方 Cookie 重试）');
+  }
+
+  function extractXMediaEntities(node) {
+    if (!node) return [];
+    if (Array.isArray(node.media_entities2) && node.media_entities2.length) {
+      return node.media_entities2;
+    }
+    if (Array.isArray(node.media_entities) && node.media_entities.length) {
+      return node.media_entities;
+    }
+    const leg = node.legacy || {};
+    if (leg.extended_entities && Array.isArray(leg.extended_entities.media) && leg.extended_entities.media.length) {
+      return leg.extended_entities.media;
+    }
+    if (leg.entities && Array.isArray(leg.entities.media) && leg.entities.media.length) {
+      return leg.entities.media;
+    }
+    // 兼容 unified_card 中的 media_entities（部分视频/引用/卡片推文）
+    let cardObj = null;
+    if (node.unified_card && typeof node.unified_card === 'object') {
+      cardObj = node.unified_card;
+    } else if (typeof node.unified_card === 'string') {
+      try {
+        cardObj = JSON.parse(node.unified_card);
+      } catch (_) {}
+    } else {
+      const bindingValues =
+        (node.card && node.card.legacy && node.card.legacy.binding_values) ||
+        (node.card && node.card.binding_values);
+      if (Array.isArray(bindingValues)) {
+        const unified = bindingValues.find((b) => b && b.key === 'unified_card');
+        const rawJson = unified && unified.value && unified.value.string_value;
+        if (rawJson) {
+          try {
+            cardObj = JSON.parse(rawJson);
+          } catch (_) {}
+        }
+      }
+    }
+    if (cardObj && cardObj.media_entities && typeof cardObj.media_entities === 'object') {
+      const list = Object.values(cardObj.media_entities);
+      if (list.length) return list;
+    }
+    return [];
+  }
+
+  function unwrapXTweetNode(node) {
+    if (!node) return null;
+    if (node.__typename === 'TweetWithVisibilityResults' && node.tweet) {
+      return node.tweet;
+    }
+    return node;
   }
 
   function extractXResultFromGraphql(json, tweetId, sourceUrl) {
     const data = (json && json.data) || {};
-    let result =
+    let result = unwrapXTweetNode(
       (data.tweet_result_by_rest_id && data.tweet_result_by_rest_id.result) ||
-      (data.tweetResult && data.tweetResult.result);
+      (data.tweetResult && data.tweetResult.result)
+    );
     if (!result) return null;
-    if (result.__typename === 'TweetWithVisibilityResults' && result.tweet) {
-      result = result.tweet;
+    if (result.__typename === 'TweetTombstone' || result.__typename === 'TweetUnavailable') {
+      const reason =
+        (result.tombstone && result.tombstone.text && result.tombstone.text.text) ||
+        result.reason ||
+        result.__typename;
+      throw new Error('X 推文当前不可访问（' + reason + '），可能是受保护/年龄限制内容，可在设置中登录或填入自己的 X Cookie 后重试');
     }
+
+    const rtResult = unwrapXTweetNode(
+      (result.retweeted_status_result && result.retweeted_status_result.result) ||
+      (result.legacy && result.legacy.retweeted_status_result && result.legacy.retweeted_status_result.result)
+    );
+    const qtResult = unwrapXTweetNode(result.quoted_status_result && result.quoted_status_result.result);
+
+    let mediaNode = result;
+    let extMedia = extractXMediaEntities(result);
+    if (!extMedia.length && rtResult) {
+      const rtMedia = extractXMediaEntities(rtResult);
+      if (rtMedia.length) {
+        extMedia = rtMedia;
+        mediaNode = rtResult;
+      }
+    }
+    if (!extMedia.length && qtResult) {
+      const qtMedia = extractXMediaEntities(qtResult);
+      if (qtMedia.length) {
+        extMedia = qtMedia;
+        mediaNode = qtResult;
+      }
+    }
+
+    if (!extMedia.length) {
+      const keys = Object.keys(result).slice(0, 12).join(',');
+      throw new Error('该推文不包含视频或图片 [' + (result.__typename || 'unknown') + ': ' + keys + ']');
+    }
+
     const legacy = result.legacy || {};
+    const mediaLegacy = (mediaNode && mediaNode.legacy) || {};
     const userObj =
-      (result.core && result.core.user_results && result.core.user_results.result) || {};
+      (result.core && result.core.user_results && result.core.user_results.result) ||
+      (mediaNode.core && mediaNode.core.user_results && mediaNode.core.user_results.result) ||
+      {};
     const screenName =
       (userObj.core && userObj.core.screen_name) ||
       (userObj.legacy && userObj.legacy.screen_name) ||
       '';
-    const title = legacy.full_text || legacy.text || 'X 媒体内容';
+    const title = legacy.full_text || legacy.text || mediaLegacy.full_text || mediaLegacy.text || 'X 媒体内容';
     const baseName = sanitizeFilename((screenName ? screenName + '_' : '') + title, 'x_' + tweetId);
-
-    const extMedia =
-      (Array.isArray(result.media_entities2) && result.media_entities2.length
-        ? result.media_entities2
-        : legacy.extended_entities && Array.isArray(legacy.extended_entities.media) && legacy.extended_entities.media.length
-        ? legacy.extended_entities.media
-        : legacy.entities && Array.isArray(legacy.entities.media)
-        ? legacy.entities.media
-        : []);
-    if (!extMedia.length) {
-      throw new Error('该推文不包含视频或图片');
-    }
 
     const media = [];
     extMedia.forEach((m, idx) => {
@@ -526,7 +799,9 @@
       }
     });
 
-    if (!media.length) return null;
+    if (!media.length) {
+      throw new Error('已检测到推文媒体节点，但未找到可直下的 MP4 或原图（可能仅为流媒体清单）');
+    }
     return {
       platform: 'x',
       platformLabel: 'X / Twitter',

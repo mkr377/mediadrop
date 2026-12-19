@@ -5,6 +5,7 @@
   let isBusy = false;
   let statusTimer = null;
   let toastTimer = null;
+  let nativeInfo = { platform: 'web', shellVersion: '' };
 
   const els = {
     envBadge: document.getElementById('envBadge'),
@@ -33,8 +34,14 @@
     updateStatus: document.getElementById('updateStatus'),
     igCookieInput: document.getElementById('igCookieInput'),
     xCookieInput: document.getElementById('xCookieInput'),
+    tiktokCookieInput: document.getElementById('tiktokCookieInput'),
     autoSaveToggle: document.getElementById('autoSaveToggle'),
     loginIgBtn: document.getElementById('loginIgBtn'),
+    importIgCookieBtn: document.getElementById('importIgCookieBtn'),
+    loginXBtn: document.getElementById('loginXBtn'),
+    importXCookieBtn: document.getElementById('importXCookieBtn'),
+    loginTiktokBtn: document.getElementById('loginTiktokBtn'),
+    importTiktokCookieBtn: document.getElementById('importTiktokCookieBtn'),
     saveSettingsBtn: document.getElementById('saveSettingsBtn'),
     // 预览弹窗
     playerModal: document.getElementById('playerModal'),
@@ -349,11 +356,200 @@
     setTimeout(checkClipboardAndAutoDownload, 350);
   };
 
+  function cookieDomainMatches(domain, platform) {
+    if (!domain) return true;
+    const d = String(domain).toLowerCase();
+    if (platform === 'x') return d.includes('x.com') || d.includes('twitter.com');
+    if (platform === 'instagram') return d.includes('instagram.com');
+    if (platform === 'tiktok') return d.includes('tiktok.com');
+    return true;
+  }
+
+  function joinCookieMap(map) {
+    const out = [];
+    map.forEach((v, k) => {
+      if (k && v !== undefined && v !== null) out.push(k + '=' + v);
+    });
+    return out.join('; ');
+  }
+
+  function appendCookiePairs(str, map) {
+    if (!str) return;
+    const clean = String(str).replace(/^\s*cookie\s*:\s*/i, '').trim();
+    const parts = clean.split(/[;\r\n]+/);
+    for (const p of parts) {
+      const idx = p.indexOf('=');
+      if (idx <= 0) continue;
+      const k = p.slice(0, idx).trim();
+      const v = p.slice(idx + 1).trim();
+      if (/^[A-Za-z0-9._-]+$/.test(k) && v !== '') {
+        map.set(k, v);
+      }
+    }
+  }
+
+  function normalizeCookieInput(raw, platform) {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    const map = new Map();
+
+    // 1. Cookie-Editor JSON 格式 ([{name, value, domain}] 或 {cookies: [...]})
+    if (text.startsWith('[') || text.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(text);
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed && parsed.cookies) ? parsed.cookies : null;
+        if (list) {
+          for (const item of list) {
+            if (!item || !item.name || item.value === undefined) continue;
+            if (!cookieDomainMatches(item.domain, platform)) continue;
+            map.set(String(item.name).trim(), String(item.value).trim());
+          }
+          if (map.size) return joinCookieMap(map);
+        }
+      } catch (_) {}
+    }
+
+    // 2. Copy as cURL (bash / cmd / PowerShell)
+    if (/\bcurl\b/i.test(text)) {
+      const normalized = (text.includes('^"')
+        ? text.replace(/\^\r?\n/g, ' ').replace(/\^"/g, '"').replace(/\^%/g, '%').replace(/\^\^/g, '^')
+        : text.replace(/\\\r?\n/g, ' '));
+      const hdrRe = /-H\s+(?:'([^']*)'|"((?:\\.|[^"\\])*)")/gi;
+      let m;
+      while ((m = hdrRe.exec(normalized)) !== null) {
+        const val = (m[1] !== undefined ? m[1] : m[2].replace(/\\"/g, '"')).trim();
+        if (/^cookie\s*:/i.test(val)) {
+          appendCookiePairs(val, map);
+        } else if (platform === 'x' && /^x-csrf-token\s*:/i.test(val) && !map.has('ct0')) {
+          const csrf = val.slice(val.indexOf(':') + 1).trim();
+          if (csrf) map.set('ct0', csrf);
+        }
+      }
+      const bRe = /(?:-b|--cookie)\s+(?:'([^']*)'|"((?:\\.|[^"\\])*)")/gi;
+      while ((m = bRe.exec(normalized)) !== null) {
+        const val = m[1] !== undefined ? m[1] : m[2].replace(/\\"/g, '"');
+        appendCookiePairs(val, map);
+      }
+      if (!map.size) {
+        const psMatch = normalized.match(/["']cookie["']\s*=\s*["']([^"']+)["']/i);
+        if (psMatch) appendCookiePairs(psMatch[1], map);
+      }
+      if (map.size) return joinCookieMap(map);
+    }
+
+    // 3. Netscape cookies.txt (支持 #HttpOnly_ 前缀)
+    if (text.includes('\t')) {
+      const lines = text.split(/\r?\n/);
+      let foundNetscape = false;
+      for (const rawLine of lines) {
+        let line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith('#HttpOnly_')) {
+          line = line.slice('#HttpOnly_'.length);
+        } else if (line.startsWith('#')) {
+          continue;
+        }
+        const cols = line.split('\t');
+        if (cols.length >= 7) {
+          foundNetscape = true;
+          if (!cookieDomainMatches(cols[0], platform)) continue;
+          const k = cols[5].trim();
+          const v = cols[6].trim();
+          if (k && v !== '') map.set(k, v);
+        }
+      }
+      if (foundNetscape && map.size) return joinCookieMap(map);
+    }
+
+    // 4. 原始请求头 Cookie: ... 或 key=value; key2=value2
+    const headerLines = text.split(/\r?\n/);
+    const cookieLine = headerLines.find((l) => /^\s*cookie\s*:/i.test(l));
+    if (cookieLine) {
+      appendCookiePairs(cookieLine, map);
+    } else {
+      appendCookiePairs(text, map);
+    }
+    return map.size ? joinCookieMap(map) : text;
+  }
+
+  function hasTiktokSessionCookie(cookie) {
+    return (
+      !!cookie &&
+      (cookie.includes('sessionid=') ||
+        cookie.includes('sessionid_ss=') ||
+        cookie.includes('sid_tt=') ||
+        cookie.includes('sid_guard='))
+    );
+  }
+
+  function validatePlatformCookieMessage(platform, cookie) {
+    if (!cookie) return { ok: false, msg: '未识别到有效 Cookie，请检查剪贴板内容' };
+    if (platform === 'instagram') {
+      if (!cookie.includes('sessionid=')) {
+        return { ok: false, msg: '未检测到 sessionid（请从 Network/Cookie-Editor 复制完整 HttpOnly Cookie）' };
+      }
+      return { ok: true, msg: '已导入 Instagram Cookie（含 sessionid）' };
+    }
+    if (platform === 'tiktok') {
+      if (!hasTiktokSessionCookie(cookie)) {
+        return { ok: false, msg: '未检测到 sessionid / sid_tt（请从 Network/Cookie-Editor 复制完整 HttpOnly Cookie）' };
+      }
+      return { ok: true, msg: '已导入 TikTok Cookie（含登录态）' };
+    }
+    const hasAuth = cookie.includes('auth_token=');
+    const hasCt0 = cookie.includes('ct0=');
+    if (!hasAuth) {
+      return { ok: false, msg: '未检测到 auth_token（请从 Network/Cookie-Editor 复制完整 HttpOnly Cookie）' };
+    }
+    if (!hasCt0) {
+      return { ok: false, msg: '检测到 auth_token 但缺少 ct0，请粘贴完整 Cookie 或 cURL 后再试' };
+    }
+    return { ok: true, msg: '已导入 X Cookie（含 auth_token + ct0）' };
+  }
+
+  async function importCookieFromClipboard(platform) {
+    try {
+      const raw = await window.NativeBridge.readClipboard();
+      if (!raw || !raw.trim()) {
+        setStatus('剪贴板为空', 'warn');
+        showToast('剪贴板为空');
+        return;
+      }
+      const normalized = normalizeCookieInput(raw, platform);
+      const inputEl =
+        platform === 'instagram'
+          ? els.igCookieInput
+          : platform === 'tiktok'
+          ? els.tiktokCookieInput
+          : els.xCookieInput;
+      if (inputEl) inputEl.value = normalized;
+      const check = validatePlatformCookieMessage(platform, normalized);
+      if (!check.ok) {
+        setStatus(check.msg, 'warn');
+        showToast(check.msg, 2800);
+        return;
+      }
+      const s = loadSettings();
+      if (platform === 'instagram') s.igCookie = normalized;
+      else if (platform === 'tiktok') s.tiktokCookie = normalized;
+      else s.xCookie = normalized;
+      saveSettings(s);
+      setStatus(check.msg, 'ok');
+      showToast(check.msg, 2400);
+    } catch (err) {
+      setStatus('读取剪贴板失败：' + (err.message || err), 'warn');
+    }
+  }
+
   window.__onPlatformCookie = function (plat, cookie) {
     if (!cookie) {
       setStatus(
         plat === 'instagram'
           ? '尚未检测到 Instagram 登录态（缺少 sessionid），请先在弹窗网页中完成登录后再点保存'
+          : plat === 'x'
+          ? '尚未检测到 X 登录态（缺少 auth_token / ct0），请先在弹窗网页中完成登录后再点保存'
+          : plat === 'tiktok'
+          ? '尚未检测到 TikTok 登录态（缺少 sessionid / sid_tt），请先在弹窗网页中完成登录后再点保存'
           : '尚未检测到有效登录 Cookie',
         'warn'
       );
@@ -369,13 +565,23 @@
       if (els.igCookieInput) els.igCookieInput.value = cookie;
       setStatus('已自动获取并保存 Instagram 官方 Cookie（仅存本机）', 'ok');
     } else if (plat === 'x') {
-      if (!cookie.includes('auth_token=')) {
-        setStatus('尚未检测到 X 登录态（缺少 auth_token），请先在网页中完成登录', 'warn');
+      if (!cookie.includes('auth_token=') || !cookie.includes('ct0=')) {
+        setStatus('尚未检测到完整 X 登录态（缺少 auth_token / ct0），请先在网页中完成登录', 'warn');
         return;
       }
       s.xCookie = cookie;
       if (els.xCookieInput) els.xCookieInput.value = cookie;
       setStatus('已自动获取并保存 X 官方 Cookie（仅存本机）', 'ok');
+    } else if (plat === 'tiktok') {
+      if (!hasTiktokSessionCookie(cookie)) {
+        setStatus('尚未检测到 TikTok 登录态（缺少 sessionid / sid_tt），请先在网页中完成登录', 'warn');
+        showToast('未检测到 TikTok 登录态', 2400);
+        return;
+      }
+      s.tiktokCookie = cookie;
+      if (els.tiktokCookieInput) els.tiktokCookieInput.value = cookie;
+      setStatus('已自动获取并保存 TikTok 官方 Cookie（仅存本机）', 'ok');
+      showToast('已保存 TikTok Cookie', 2200);
     }
     saveSettings(s);
   };
@@ -400,6 +606,7 @@
     els.updateUrlInput.value = s.updateUrl || '';
     els.igCookieInput.value = s.igCookie || '';
     els.xCookieInput.value = s.xCookie || '';
+    if (els.tiktokCookieInput) els.tiktokCookieInput.value = s.tiktokCookie || '';
     if (els.autoSaveToggle) els.autoSaveToggle.checked = s.autoSave !== false;
     els.updateStatus.textContent = '';
     els.settingsModal.classList.remove('hidden');
@@ -409,9 +616,26 @@
     els.settingsModal.classList.add('hidden');
   }
 
+  function isVersionOlder(current, minVer) {
+    if (!current) return false;
+    const a = String(current).replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+    const b = String(minVer).replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+      const av = a[i] || 0;
+      const bv = b[i] || 0;
+      if (av < bv) return true;
+      if (av > bv) return false;
+    }
+    return false;
+  }
+
   async function initInfo() {
     try {
       const info = await window.NativeBridge.getInfo();
+      if (info && typeof info === 'object') {
+        nativeInfo = info;
+      }
       const map = { android: 'Android', ios: 'iOS', web: 'Web' };
       els.envBadge.textContent = map[info.platform] || info.platform;
       els.bundleVersion.textContent =
@@ -438,14 +662,48 @@
   els.saveSettingsBtn.addEventListener('click', () => {
     const s = loadSettings();
     s.updateUrl = (els.updateUrlInput.value || '').trim();
-    s.igCookie = (els.igCookieInput.value || '').trim();
-    s.xCookie = (els.xCookieInput.value || '').trim();
+    const rawIg = (els.igCookieInput.value || '').trim();
+    const rawX = (els.xCookieInput.value || '').trim();
+    const rawTt = els.tiktokCookieInput ? (els.tiktokCookieInput.value || '').trim() : '';
+    s.igCookie = rawIg ? normalizeCookieInput(rawIg, 'instagram') : '';
+    s.xCookie = rawX ? normalizeCookieInput(rawX, 'x') : '';
+    s.tiktokCookie = rawTt ? normalizeCookieInput(rawTt, 'tiktok') : '';
+    els.igCookieInput.value = s.igCookie;
+    els.xCookieInput.value = s.xCookie;
+    if (els.tiktokCookieInput) els.tiktokCookieInput.value = s.tiktokCookie;
     s.autoSave = els.autoSaveToggle ? els.autoSaveToggle.checked : true;
     saveSettings(s);
     closeSettings();
+    if (s.xCookie && (!s.xCookie.includes('auth_token=') || !s.xCookie.includes('ct0='))) {
+      setStatus('已保存，但 X Cookie 缺少 auth_token 或 ct0（请求可能仍走免登）', 'warn');
+      showToast('X Cookie 不完整', 2400);
+      return;
+    }
+    if (s.igCookie && !s.igCookie.includes('sessionid=')) {
+      setStatus('已保存，但 Instagram Cookie 缺少 sessionid', 'warn');
+      showToast('IG Cookie 不完整', 2400);
+      return;
+    }
+    if (s.tiktokCookie && !hasTiktokSessionCookie(s.tiktokCookie)) {
+      setStatus('已保存，但 TikTok Cookie 缺少 sessionid / sid_tt', 'warn');
+      showToast('TikTok Cookie 不完整', 2400);
+      return;
+    }
     setStatus('', '');
     showToast('已保存');
   });
+
+  if (els.importIgCookieBtn) {
+    els.importIgCookieBtn.addEventListener('click', () => importCookieFromClipboard('instagram'));
+  }
+
+  if (els.importXCookieBtn) {
+    els.importXCookieBtn.addEventListener('click', () => importCookieFromClipboard('x'));
+  }
+
+  if (els.importTiktokCookieBtn) {
+    els.importTiktokCookieBtn.addEventListener('click', () => importCookieFromClipboard('tiktok'));
+  }
 
   if (els.loginIgBtn) {
     els.loginIgBtn.addEventListener('click', async () => {
@@ -454,7 +712,46 @@
         setStatus('正在打开 Instagram 官方登录页，登录完成后返回即可自动保存 Cookie...', '');
         await window.NativeBridge.openPlatformLogin('instagram');
       } catch (err) {
-        setStatus(err.message || '打开登录页失败', 'err');
+        const msg = err.message || '打开登录页失败';
+        setStatus(msg, 'err');
+        showToast(msg, 2600);
+      }
+    });
+  }
+
+  if (els.loginXBtn) {
+    els.loginXBtn.addEventListener('click', async () => {
+      try {
+        closeSettings();
+        setStatus('正在打开 X 官方登录页，登录完成后返回即可自动保存 Cookie...', '');
+        await window.NativeBridge.openPlatformLogin('x');
+      } catch (err) {
+        const msg = err.message || '打开登录页失败';
+        setStatus(msg, 'err');
+        showToast(msg, 2600);
+      }
+    });
+  }
+
+  if (els.loginTiktokBtn) {
+    els.loginTiktokBtn.addEventListener('click', async () => {
+      if (nativeInfo.platform === 'ios' && isVersionOlder(nativeInfo.shellVersion, '1.3.13')) {
+        const msg =
+          '当前 iOS 壳版本 (' +
+          (nativeInfo.shellVersion || '旧版') +
+          ') 暂不支持应用内登录 TikTok，请先用「从剪贴板导入 Cookie」，或重新编译安装新版 .ipa';
+        setStatus(msg, 'warn');
+        showToast('旧版 iOS 壳不支持内登 TikTok，请改用剪贴板导入或重装 .ipa', 3200);
+        return;
+      }
+      try {
+        closeSettings();
+        setStatus('正在打开 TikTok 官方登录页，登录完成后返回即可自动保存 Cookie...', '');
+        await window.NativeBridge.openPlatformLogin('tiktok');
+      } catch (err) {
+        const msg = err.message || '打开登录页失败';
+        setStatus(msg, 'err');
+        showToast(msg, 2600);
       }
     });
   }
@@ -510,7 +807,7 @@
 
   initInfo();
   renderHistory();
-  // 自动清理之前版本误存的无 sessionid 脏 Instagram Cookie
+  // 自动清理之前版本误存的无有效登录态脏 Cookie
   (function cleanupInvalidCookies() {
     const s = loadSettings();
     let changed = false;
@@ -520,6 +817,10 @@
     }
     if (s.xCookie && !s.xCookie.includes('auth_token=')) {
       s.xCookie = '';
+      changed = true;
+    }
+    if (s.tiktokCookie && !hasTiktokSessionCookie(s.tiktokCookie)) {
+      s.tiktokCookie = '';
       changed = true;
     }
     if (changed) saveSettings(s);

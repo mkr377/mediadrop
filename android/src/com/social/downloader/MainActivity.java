@@ -44,7 +44,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
-    private static final String SHELL_VERSION = "1.3.9";
+    private static final String SHELL_VERSION = "1.3.16";
     private static final String PREFS = "mediadrop_shell";
     private static final String KEY_BUNDLE_VER = "bundle_version";
     private static final String KEY_LIVE_URL = "live_url";
@@ -629,14 +629,129 @@ public class MainActivity extends Activity {
         runOnUiThread(this::loadCurrentBundle);
     }
 
+    private boolean hasValidPlatformCookie(String platform, String cookie) {
+        if (cookie == null || cookie.isEmpty()) return false;
+        if ("x".equals(platform)) {
+            return cookie.contains("auth_token=") && cookie.contains("ct0=");
+        }
+        if ("tiktok".equals(platform)) {
+            return cookie.contains("sessionid=")
+                    || cookie.contains("sessionid_ss=")
+                    || cookie.contains("sid_tt=")
+                    || cookie.contains("sid_guard=");
+        }
+        return cookie.contains("sessionid=");
+    }
+
+    private String mergeCookieHeader(String... cookieStrings) {
+        java.util.LinkedHashMap<String, String> map = new java.util.LinkedHashMap<>();
+        if (cookieStrings != null) {
+            for (String raw : cookieStrings) {
+                if (raw == null || raw.isEmpty()) continue;
+                String[] parts = raw.split(";");
+                for (String p : parts) {
+                    int idx = p.indexOf('=');
+                    if (idx <= 0) continue;
+                    String k = p.substring(0, idx).trim();
+                    String v = p.substring(idx + 1).trim();
+                    if (!k.isEmpty() && !v.isEmpty()) {
+                        map.put(k, v);
+                    }
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(e.getKey()).append("=").append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    private String cookieKeyNames(String cookie) {
+        if (cookie == null || cookie.isEmpty()) return "(empty)";
+        StringBuilder sb = new StringBuilder();
+        for (String p : cookie.split(";")) {
+            int idx = p.indexOf('=');
+            if (idx > 0) {
+                if (sb.length() > 0) sb.append(",");
+                sb.append(p.substring(0, idx).trim());
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : "(none)";
+    }
+
+    private String readPlatformCookie(CookieManager cm, String platform, String cookieHost, String currentUrl) {
+        String curCookie = "";
+        if (currentUrl != null && (currentUrl.startsWith("http://") || currentUrl.startsWith("https://"))) {
+            String low = currentUrl.toLowerCase();
+            if (("tiktok".equals(platform) && low.contains("tiktok.com"))
+                    || ("x".equals(platform) && (low.contains("x.com") || low.contains("twitter.com")))
+                    || ("instagram".equals(platform) && low.contains("instagram.com"))) {
+                curCookie = cm.getCookie(currentUrl);
+            }
+        }
+        if ("x".equals(platform)) {
+            return mergeCookieHeader(
+                    cm.getCookie("https://twitter.com/"),
+                    cm.getCookie("https://x.com/"),
+                    curCookie
+            );
+        }
+        if ("tiktok".equals(platform)) {
+            return mergeCookieHeader(
+                    cm.getCookie("https://tiktok.com/"),
+                    cm.getCookie("https://m.tiktok.com/"),
+                    cm.getCookie("https://www.tiktok.com/"),
+                    curCookie
+            );
+        }
+        return mergeCookieHeader(
+                cm.getCookie("https://instagram.com/"),
+                cm.getCookie(cookieHost),
+                curCookie
+        );
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private void configureLoginWebView(WebView wv, CookieManager cm) {
+        WebSettings s = wv.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setSupportMultipleWindows(true);
+        s.setJavaScriptCanOpenWindowsAutomatically(true);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            cm.setAcceptThirdPartyCookies(wv, true);
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private void handleOpenPlatformLogin(String id, JSONObject params) throws Exception {
-        String platform = params.optString("platform", "instagram").toLowerCase();
-        String loginUrl = "x".equals(platform)
-                ? "https://x.com/i/flow/login"
-                : "https://www.instagram.com/accounts/login/";
-        String cookieHost = "x".equals(platform) ? "https://x.com/" : "https://www.instagram.com/";
-        String title = "x".equals(platform) ? "登录 X 官方账号" : "登录 Instagram 官方账号";
+        String rawPlatform = params.optString("platform", "instagram").toLowerCase();
+        String platform;
+        String loginUrl;
+        String cookieHost;
+        String title;
+        if ("x".equals(rawPlatform)) {
+            platform = "x";
+            loginUrl = "https://x.com/i/flow/login";
+            cookieHost = "https://x.com/";
+            title = "登录 X 官方账号";
+        } else if ("tiktok".equals(rawPlatform)) {
+            platform = "tiktok";
+            loginUrl = "https://www.tiktok.com/login";
+            cookieHost = "https://www.tiktok.com/";
+            title = "登录 TikTok 官方账号";
+        } else {
+            platform = "instagram";
+            loginUrl = "https://www.instagram.com/accounts/login/";
+            cookieHost = "https://www.instagram.com/";
+            title = "登录 Instagram 官方账号";
+        }
 
         JSONObject okRes = new JSONObject();
         okRes.put("ok", true);
@@ -686,73 +801,198 @@ public class MainActivity extends Activity {
             bar.addView(titleTv);
             bar.addView(doneBtn);
 
-            WebView loginWv = new WebView(MainActivity.this);
-            WebSettings s = loginWv.getSettings();
-            s.setJavaScriptEnabled(true);
-            s.setDomStorageEnabled(true);
-            s.setDatabaseEnabled(true);
-            s.setLoadWithOverviewMode(true);
-            s.setUseWideViewPort(true);
-            s.setSupportMultipleWindows(false);
-            s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-            s.setUserAgentString("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1");
+            android.widget.FrameLayout webContainer = new android.widget.FrameLayout(MainActivity.this);
+            webContainer.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
             CookieManager cm = CookieManager.getInstance();
             cm.setAcceptCookie(true);
-            String existing = cm.getCookie(cookieHost);
-            boolean hasValid = existing != null && (("instagram".equals(platform) && existing.contains("sessionid="))
-                    || ("x".equals(platform) && existing.contains("auth_token=") && existing.contains("ct0=")));
-            if (!hasValid && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                cm.removeAllCookies(null);
-                cm.flush();
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                cm.setAcceptThirdPartyCookies(loginWv, true);
-            }
-            loginWv.setWebChromeClient(new WebChromeClient());
-            loginWv.setLayoutParams(new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+            WebView loginWv = new WebView(MainActivity.this);
+            configureLoginWebView(loginWv, cm);
+            loginWv.setLayoutParams(new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            webContainer.addView(loginWv);
 
             root.addView(bar, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            root.addView(loginWv);
+            root.addView(webContainer);
 
             final boolean[] closed = new boolean[]{false};
+            final boolean[] autoScheduled = new boolean[]{false};
+            final WebView[] popupRef = new WebView[]{null};
+            final android.os.Handler pollHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            final Runnable[] pollTaskRef = new Runnable[]{null};
+
+            Runnable closePopup = () -> {
+                if (popupRef[0] != null) {
+                    WebView pw = popupRef[0];
+                    popupRef[0] = null;
+                    webContainer.removeView(pw);
+                    pw.stopLoading();
+                    pw.destroy();
+                }
+            };
+
+            Runnable cleanupOnly = () -> {
+                if (pollTaskRef[0] != null) {
+                    pollHandler.removeCallbacks(pollTaskRef[0]);
+                }
+                closePopup.run();
+                loginWv.stopLoading();
+                loginWv.destroy();
+            };
+
             Runnable captureAndClose = () -> {
                 if (closed[0]) return;
-                String cookie = cm.getCookie(cookieHost);
-                if (cookie == null) cookie = "";
-                boolean valid = ("instagram".equals(platform) && cookie.contains("sessionid="))
-                        || ("x".equals(platform) && cookie.contains("auth_token=") && cookie.contains("ct0="));
                 closed[0] = true;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    cm.flush();
+                }
+                String curUrl = popupRef[0] != null ? popupRef[0].getUrl() : loginWv.getUrl();
+                String cookie = readPlatformCookie(cm, platform, cookieHost, curUrl);
+                boolean valid = hasValidPlatformCookie(platform, cookie);
+                android.util.Log.d("MediaDropLogin", "capture platform=" + platform + " valid=" + valid
+                        + " url=" + curUrl + " keys=" + cookieKeyNames(cookie));
                 if (dialog.isShowing()) {
                     dialog.dismiss();
                 }
-                loginWv.destroy();
+                cleanupOnly.run();
                 String payloadCookie = valid ? cookie : "";
                 String js = "window.__onPlatformCookie && window.__onPlatformCookie("
                         + JSONObject.quote(platform) + "," + JSONObject.quote(payloadCookie) + ");";
                 webView.evaluateJavascript(js, null);
             };
 
+            Runnable checkCookieAndAutoClose = () -> {
+                if (closed[0] || autoScheduled[0]) return;
+                String curUrl = popupRef[0] != null ? popupRef[0].getUrl() : loginWv.getUrl();
+                String c = readPlatformCookie(cm, platform, cookieHost, curUrl);
+                if (hasValidPlatformCookie(platform, c)) {
+                    autoScheduled[0] = true;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        cm.flush();
+                    }
+                    android.util.Log.d("MediaDropLogin", "auto-detected valid cookie for " + platform
+                            + " at " + curUrl + " keys=" + cookieKeyNames(c));
+                    pollHandler.postDelayed(captureAndClose, 800);
+                }
+            };
+
+            pollTaskRef[0] = new Runnable() {
+                @Override
+                public void run() {
+                    if (closed[0]) return;
+                    checkCookieAndAutoClose.run();
+                    if (!closed[0] && !autoScheduled[0]) {
+                        pollHandler.postDelayed(this, 1000);
+                    }
+                }
+            };
+
             cancelBtn.setOnClickListener(v -> {
                 if (closed[0]) return;
                 closed[0] = true;
-                dialog.dismiss();
-                loginWv.destroy();
+                if (dialog.isShowing()) {
+                    dialog.dismiss();
+                }
+                cleanupOnly.run();
             });
             doneBtn.setOnClickListener(v -> captureAndClose.run());
+
+            dialog.setOnDismissListener(d -> {
+                if (!closed[0]) {
+                    closed[0] = true;
+                    cleanupOnly.run();
+                }
+            });
+
+            loginWv.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
+                    closePopup.run();
+                    WebView popupWv = new WebView(MainActivity.this);
+                    configureLoginWebView(popupWv, cm);
+                    popupWv.setLayoutParams(new android.widget.FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT));
+                    popupWv.setWebChromeClient(new WebChromeClient() {
+                        @Override
+                        public void onCloseWindow(WebView window) {
+                            closePopup.run();
+                            checkCookieAndAutoClose.run();
+                        }
+                    });
+                    popupWv.setWebViewClient(new WebViewClient() {
+                        @Override
+                        public boolean shouldOverrideUrlLoading(WebView v, android.webkit.WebResourceRequest request) {
+                            String u = request.getUrl() != null ? request.getUrl().toString() : "";
+                            if (!(u.startsWith("http://") || u.startsWith("https://"))) {
+                                android.util.Log.d("MediaDropLogin", "popup blocked scheme: " + u);
+                                checkCookieAndAutoClose.run();
+                                return true;
+                            }
+                            return false;
+                        }
+
+                        @Override
+                        @SuppressWarnings("deprecation")
+                        public boolean shouldOverrideUrlLoading(WebView v, String url) {
+                            if (!(url != null && (url.startsWith("http://") || url.startsWith("https://")))) {
+                                checkCookieAndAutoClose.run();
+                                return true;
+                            }
+                            return false;
+                        }
+
+                        @Override
+                        public void onPageFinished(WebView v, String url) {
+                            super.onPageFinished(v, url);
+                            checkCookieAndAutoClose.run();
+                        }
+
+                        @Override
+                        public void doUpdateVisitedHistory(WebView v, String url, boolean isReload) {
+                            super.doUpdateVisitedHistory(v, url, isReload);
+                            checkCookieAndAutoClose.run();
+                        }
+                    });
+                    popupRef[0] = popupWv;
+                    webContainer.addView(popupWv);
+                    WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                    transport.setWebView(popupWv);
+                    resultMsg.sendToTarget();
+                    return true;
+                }
+
+                @Override
+                public void onCloseWindow(WebView window) {
+                    android.util.Log.d("MediaDropLogin", "main loginWv onCloseWindow");
+                    checkCookieAndAutoClose.run();
+                }
+            });
 
             loginWv.setWebViewClient(new WebViewClient() {
                 @Override
                 public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
                     String u = request.getUrl() != null ? request.getUrl().toString() : "";
-                    return !(u.startsWith("http://") || u.startsWith("https://"));
+                    if (!(u.startsWith("http://") || u.startsWith("https://"))) {
+                        android.util.Log.d("MediaDropLogin", "blocked deep link: " + u);
+                        checkCookieAndAutoClose.run();
+                        return true;
+                    }
+                    return false;
                 }
 
                 @Override
                 @SuppressWarnings("deprecation")
                 public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                    return !(url != null && (url.startsWith("http://") || url.startsWith("https://")));
+                    if (!(url != null && (url.startsWith("http://") || url.startsWith("https://")))) {
+                        checkCookieAndAutoClose.run();
+                        return true;
+                    }
+                    return false;
                 }
 
                 @Override
@@ -787,13 +1027,17 @@ public class MainActivity extends Activity {
                 }
 
                 @Override
+                public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                    super.doUpdateVisitedHistory(view, url, isReload);
+                    android.util.Log.d("MediaDropLogin", "history url=" + url);
+                    checkCookieAndAutoClose.run();
+                }
+
+                @Override
                 public void onPageFinished(WebView view, String url) {
                     super.onPageFinished(view, url);
-                    String c = cm.getCookie(cookieHost);
-                    if (c != null && (("instagram".equals(platform) && c.contains("sessionid="))
-                            || ("x".equals(platform) && c.contains("auth_token=") && c.contains("ct0=")))) {
-                        view.postDelayed(captureAndClose, 600);
-                    }
+                    android.util.Log.d("MediaDropLogin", "finished url=" + url);
+                    checkCookieAndAutoClose.run();
                 }
             });
 
@@ -804,10 +1048,8 @@ public class MainActivity extends Activity {
             }
             dialog.show();
 
-            java.util.Map<String, String> extraHeaders = new java.util.HashMap<>();
-            extraHeaders.put("X-Requested-With", "");
-            extraHeaders.put("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
-            loginWv.loadUrl(loginUrl, extraHeaders);
+            loginWv.loadUrl(loginUrl);
+            pollHandler.postDelayed(pollTaskRef[0], 1500);
         });
     }
 

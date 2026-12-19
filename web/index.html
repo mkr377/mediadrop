@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="color-scheme" content="light" />
   <title>MediaDrop</title>
-  <link rel="stylesheet" href="./css/app.css" />
+  <link rel="stylesheet" href="./css/app.css?v=1.3.17" />
 </head>
 <body>
   <div class="app">
@@ -100,8 +100,12 @@
             <span class="cell-title accent-text">登录 Instagram</span>
             <span class="chevron" aria-hidden="true">›</span>
           </button>
+          <button id="importIgCookieBtn" class="cell action-cell" type="button">
+            <span class="cell-title">从剪贴板导入 Cookie</span>
+            <span class="chevron" aria-hidden="true">›</span>
+          </button>
           <div class="cell field-cell">
-            <textarea id="igCookieInput" rows="2" placeholder="Cookie（sessionid=...）" spellcheck="false"></textarea>
+            <textarea id="igCookieInput" rows="2" placeholder="粘贴 Cookie / cURL / JSON / cookies.txt" spellcheck="false"></textarea>
           </div>
         </div>
 
@@ -109,10 +113,36 @@
           <span class="section-label">X（可选）</span>
         </div>
         <div class="group">
+          <button id="loginXBtn" class="cell action-cell" type="button">
+            <span class="cell-title accent-text">登录 X</span>
+            <span class="chevron" aria-hidden="true">›</span>
+          </button>
+          <button id="importXCookieBtn" class="cell action-cell" type="button">
+            <span class="cell-title">从剪贴板导入 Cookie</span>
+            <span class="chevron" aria-hidden="true">›</span>
+          </button>
           <div class="cell field-cell">
-            <textarea id="xCookieInput" rows="2" placeholder="Cookie（auth_token=...）" spellcheck="false"></textarea>
+            <textarea id="xCookieInput" rows="2" placeholder="粘贴 Cookie / cURL / JSON / cookies.txt" spellcheck="false"></textarea>
           </div>
         </div>
+
+        <div class="section-header">
+          <span class="section-label">TikTok（可选）</span>
+        </div>
+        <div class="group">
+          <button id="loginTiktokBtn" class="cell action-cell" type="button">
+            <span class="cell-title accent-text">登录 TikTok</span>
+            <span class="chevron" aria-hidden="true">›</span>
+          </button>
+          <button id="importTiktokCookieBtn" class="cell action-cell" type="button">
+            <span class="cell-title">从剪贴板导入 Cookie</span>
+            <span class="chevron" aria-hidden="true">›</span>
+          </button>
+          <div class="cell field-cell">
+            <textarea id="tiktokCookieInput" rows="2" placeholder="粘贴 Cookie / cURL / JSON / cookies.txt" spellcheck="false"></textarea>
+          </div>
+        </div>
+        <div class="sheet-footnote">内置浏览器若触发风控，建议直接从电脑浏览器复制 Cookie、cURL、Cookie-Editor JSON 或 cookies.txt 后粘贴/导入（仅存本机）。</div>
 
         <div class="section-header">
           <span class="section-label">更新源</span>
@@ -153,8 +183,8 @@
     </div>
   </div>
 
-  <script src="./js/bridge.js"></script>
-  <script src="./js/parsers.js"></script>
-  <script src="./js/app.js"></script>
+  <script src="./js/bridge.js?v=1.3.17"></script>
+  <script src="./js/parsers.js?v=1.3.17"></script>
+  <script src="./js/app.js?v=1.3.17"></script>
 </body>
 </html>

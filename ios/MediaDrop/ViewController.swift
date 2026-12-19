@@ -6,7 +6,7 @@ import Photos
 /// 只需在 GitHub Actions 编译一次 .ipa；后续修改 X/Instagram/TikTok 解析逻辑与 UI
 /// 只需修改本地 web/ 目录并通过热更新同步，无需再上 GitHub 重新编译！
 final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate {
-    private let shellVersion = "1.3.8"
+    private let shellVersion = "1.3.17"
     private let keyBundleVersion = "mediadrop_bundle_version"
     private let keyLiveUrl = "mediadrop_live_url"
     private let defaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -477,7 +477,10 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
 
                 self.reply(id: id, ok: true, payload: ["message": "热更新成功（\(version)），正在重载..."])
                 DispatchQueue.main.async {
-                    self.loadCurrentBundle()
+                    let types: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
+                    WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {
+                        self.loadCurrentBundle()
+                    }
                 }
             } catch {
                 self.reply(id: id, ok: false, payload: "热更新失败：\(error.localizedDescription)")
@@ -509,19 +512,33 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
     }
 
     private func handleOpenPlatformLogin(id: String, params: [String: Any]) {
-        let platform = (params["platform"] as? String ?? "instagram").lowercased()
-        let loginUrlStr = platform == "x"
-            ? "https://x.com/i/flow/login"
-            : "https://www.instagram.com/accounts/login/"
-        let cookieDomain = platform == "x" ? "x.com" : "instagram.com"
-        let title = platform == "x" ? "登录 X 官方账号" : "登录 Instagram 官方账号"
+        let rawPlatform = (params["platform"] as? String ?? "instagram").lowercased()
+        let platform: String
+        let loginUrlStr: String
+        let cookieDomain: String
+        let title: String
+        if rawPlatform == "x" {
+            platform = "x"
+            loginUrlStr = "https://x.com/i/flow/login"
+            cookieDomain = "x.com"
+            title = "登录 X 官方账号"
+        } else if rawPlatform == "tiktok" {
+            platform = "tiktok"
+            loginUrlStr = "https://www.tiktok.com/login"
+            cookieDomain = "tiktok.com"
+            title = "登录 TikTok 官方账号"
+        } else {
+            platform = "instagram"
+            loginUrlStr = "https://www.instagram.com/accounts/login/"
+            cookieDomain = "instagram.com"
+            title = "登录 Instagram 官方账号"
+        }
         reply(id: id, ok: true, payload: ["ok": true])
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let url = URL(string: loginUrlStr) else { return }
             let loginVC = PlatformLoginViewController(title: title, url: url, domain: cookieDomain) { cookie in
-                let valid = (platform == "instagram" && cookie.contains("sessionid="))
-                    || (platform == "x" && cookie.contains("auth_token=") && cookie.contains("ct0="))
+                let valid = hasValidPlatformCookie(domain: cookieDomain, cookie: cookie)
                 let payload = valid ? cookie : ""
                 let data = (try? JSONSerialization.data(withJSONObject: [payload])) ?? Data()
                 let arr = String(data: data, encoding: .utf8) ?? "[\"\"]"
@@ -536,15 +553,53 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
     }
 }
 
-private final class PlatformLoginViewController: UIViewController, WKNavigationDelegate {
+private func hasValidPlatformCookie(domain: String, cookie: String) -> Bool {
+    if domain.contains("instagram") {
+        return cookie.contains("sessionid=")
+    }
+    if domain.contains("tiktok") {
+        return cookie.contains("sessionid=")
+            || cookie.contains("sessionid_ss=")
+            || cookie.contains("sid_tt=")
+            || cookie.contains("sid_guard=")
+    }
+    if domain.contains("x.com") {
+        return cookie.contains("auth_token=") && cookie.contains("ct0=")
+    }
+    return false
+}
+
+private func matchesPlatformCookieDomain(_ cookieDomain: String, targetDomain: String) -> Bool {
+    let d = cookieDomain.lowercased()
+    if targetDomain.contains("x.com") {
+        return d.contains("x.com") || d.contains("twitter.com")
+    }
+    return d.contains(targetDomain.lowercased())
+}
+
+private func buildCookieString(from cookies: [HTTPCookie], targetDomain: String) -> String {
+    var dict: [String: String] = [:]
+    var order: [String] = []
+    for c in cookies where matchesPlatformCookieDomain(c.domain, targetDomain: targetDomain) {
+        if !c.name.isEmpty && !c.value.isEmpty {
+            if dict[c.name] == nil { order.append(c.name) }
+            dict[c.name] = c.value
+        }
+    }
+    return order.compactMap { k in dict[k].map { "\(k)=\($0)" } }.joined(separator: "; ")
+}
+
+private final class PlatformLoginViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
     private let targetUrl: URL
     private let domain: String
     private let onDone: (String) -> Void
     private var loginWebView: WKWebView!
+    private var popupWebView: WKWebView?
     private var spinner: UIActivityIndicatorView!
     private var errorLabel: UILabel!
+    private var pollTimer: Timer?
     private var didClose = false
-    private let mobileSafariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+    private var autoScheduled = false
 
     init(title: String, url: URL, domain: String, onDone: @escaping (String) -> Void) {
         self.targetUrl = url
@@ -555,6 +610,10 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        pollTimer?.invalidate()
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -570,10 +629,11 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
         cfg.preferences.javaScriptEnabled = true
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
 
+        // 保留系统真实 WKWebView / Safari UA，不清空已有 Cookie，降低风控概率
         loginWebView = WKWebView(frame: view.bounds, configuration: cfg)
         loginWebView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        loginWebView.customUserAgent = mobileSafariUA
         loginWebView.navigationDelegate = self
+        loginWebView.uiDelegate = self
         loginWebView.backgroundColor = .systemBackground
         view.addSubview(loginWebView)
 
@@ -599,7 +659,8 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
             errorLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 40)
         ])
 
-        clearStaleCookiesAndLoad()
+        startLoad()
+        startCookiePolling()
     }
 
     private func showError(_ text: String) {
@@ -616,44 +677,52 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
         }
     }
 
-    private func clearStaleCookiesAndLoad() {
-        let store = WKWebsiteDataStore.default().httpCookieStore
-        store.getAllCookies { [weak self] cookies in
-            guard let self = self else { return }
-            let matched = cookies.filter { $0.domain.contains(self.domain) }
-            let str = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-            let hasValid = (self.domain.contains("instagram") && str.contains("sessionid="))
-                || (self.domain.contains("x.com") && str.contains("auth_token=") && str.contains("ct0="))
-            if hasValid {
-                self.startLoad()
-                return
-            }
-            let group = DispatchGroup()
-            for c in matched {
-                group.enter()
-                store.delete(c) { group.leave() }
-            }
-            group.notify(queue: .main) {
-                self.startLoad()
-            }
-        }
-    }
-
     private func startLoad() {
         hideError()
         spinner.startAnimating()
         var req = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        req.setValue(mobileSafariUA, forHTTPHeaderField: "User-Agent")
         req.setValue("zh-CN,zh-Hans;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         loginWebView.load(req)
     }
 
+    private func startCookiePolling() {
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.checkCookieAndAutoClose()
+        }
+    }
+
+    private func closePopupWebView() {
+        if let pw = popupWebView {
+            pw.stopLoading()
+            pw.removeFromSuperview()
+            popupWebView = nil
+        }
+    }
+
+    private func checkCookieAndAutoClose() {
+        guard !didClose, !autoScheduled else { return }
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self = self, !self.didClose, !self.autoScheduled else { return }
+            let str = buildCookieString(from: cookies, targetDomain: self.domain)
+            if hasValidPlatformCookie(domain: self.domain, cookie: str) {
+                self.autoScheduled = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    self.captureCookiesAndDismiss()
+                }
+            }
+        }
+    }
+
     @objc private func reloadTapped() {
+        closePopupWebView()
         startLoad()
     }
 
     @objc private func cancelTapped() {
         didClose = true
+        pollTimer?.invalidate()
+        closePopupWebView()
         dismiss(animated: true)
     }
 
@@ -661,8 +730,31 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
         captureCookiesAndDismiss()
     }
 
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil {
+            closePopupWebView()
+            let pw = WKWebView(frame: view.bounds, configuration: configuration)
+            pw.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            pw.navigationDelegate = self
+            pw.uiDelegate = self
+            pw.backgroundColor = .systemBackground
+            view.insertSubview(pw, belowSubview: spinner)
+            popupWebView = pw
+            return pw
+        }
+        return nil
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        if webView == popupWebView {
+            closePopupWebView()
+            checkCookieAndAutoClose()
+        }
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if let scheme = navigationAction.request.url?.scheme?.lowercased(), scheme != "http" && scheme != "https" {
+            checkCookieAndAutoClose()
             decisionHandler(.cancel)
             return
         }
@@ -672,7 +764,7 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         if navigationResponse.isForMainFrame, let http = navigationResponse.response as? HTTPURLResponse, http.statusCode >= 400 {
             if http.statusCode == 429 {
-                showError("Instagram 官方限流 (HTTP 429)，可切换节点或右上角刷新重试")
+                showError("官方页面限流 (HTTP 429)，可切换节点或右上角刷新重试")
             } else {
                 showError("加载失败 (HTTP \(http.statusCode))")
             }
@@ -698,26 +790,17 @@ private final class PlatformLoginViewController: UIViewController, WKNavigationD
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         spinner.stopAnimating()
-        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
-            guard let self = self, !self.didClose else { return }
-            let matched = cookies.filter { $0.domain.contains(self.domain) }
-            let str = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-            if (self.domain.contains("instagram") && str.contains("sessionid="))
-                || (self.domain.contains("x.com") && str.contains("auth_token=") && str.contains("ct0=")) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    self.captureCookiesAndDismiss()
-                }
-            }
-        }
+        checkCookieAndAutoClose()
     }
 
     private func captureCookiesAndDismiss() {
         guard !didClose else { return }
         didClose = true
+        pollTimer?.invalidate()
+        closePopupWebView()
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self = self else { return }
-            let matched = cookies.filter { $0.domain.contains(self.domain) }
-            let str = matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            let str = buildCookieString(from: cookies, targetDomain: self.domain)
             DispatchQueue.main.async {
                 self.dismiss(animated: true) {
                     self.onDone(str)
